@@ -86,7 +86,7 @@ async def test_with_an_adapter_of_its_own_it_takes_a_pairing_code_for_matterjs_s
         by_code, draft_for(by_code), ProvidedCredentials(type=CredentialsType.code, value="3497-011-2332")
     )
 
-    assert draft.parameters and output.connected_devices == []  # the Hub reports it once saved
+    assert draft.integration_data.node_id and output.connected_devices == []  # the Hub reports it once saved
     assert by_code.id in controller.discoveries  # offered again for the next device
     assert [d.id for d in output.received_discoveries].count(by_code.id) == 2
     await controller.stop()

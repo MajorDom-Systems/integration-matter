@@ -42,7 +42,10 @@ async def _pair_draft(controller, repository, discovery):
     )
     async with repository.session() as repo:
         await repo.save(draft)
-    await controller.fetch(draft)
+    read = await controller.fetch(draft)
+    assert read is not None
+    async with repository.session() as repo:
+        await repo.save(read)
     return draft
 
 
@@ -89,12 +92,11 @@ async def _pair(controller, output, repository):
         return await repo.get(physical_id=draft.physical_id, as_=MatterDevice)
 
 
-async def test_fetch_emits_events(matter):
+async def test_fetch_returns_the_read_device(matter):
     controller, output, repository, _mvd = matter
     device = await _pair(controller, output, repository)
-    before = len(output.events)
-    await controller.fetch(device)
-    assert len(output.events) > before, "fetch should re-read the device and emit parameter-change events"
+    read = await controller.fetch(device)
+    assert read is not None and read.available and read.parameters, "fetch should re-read the whole device"
 
 
 async def test_identify_runs_against_the_device(matter):

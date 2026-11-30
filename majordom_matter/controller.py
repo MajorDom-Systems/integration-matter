@@ -4,7 +4,6 @@ import contextlib
 import inspect
 import logging
 from collections.abc import Coroutine, Generator
-from dataclasses import replace
 from typing import Any, override
 from uuid import UUID
 
@@ -14,6 +13,7 @@ from chip.clusters.Objects import ClosureControl, Identify, OperationalCredentia
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
+    DeviceUnreachableError,
     IntegrationError,
     Need,
     NoSettings,
@@ -95,7 +95,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
     # matter: matterjs-server's base URL (its API at /ws, its BLE proxy at /ble);
     # ble: the router, which MatterServerBLEDelegate lends matterjs-server for commissioning
-    needs = [Need("matter", ["matter-server"]), replace(BLE_ROUTER, is_required=False)]
+    needs = [Need("matter", ["matter-server"]), BLE_ROUTER(is_required=False)]
 
     _matter_client: MatterClient | None = None  # once connected, until stop()
     _matter_client_session: ClientSession
@@ -461,7 +461,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             raise
 
     async def _fill_draft(self, discovery: Discovery, draft: MatterDeviceState, node: MatterNode) -> MatterDeviceState:
-        """Maps a node on the fabric into the draft the Hub gave; the Hub saves it and follows the device after."""
+        """Fills the draft the Hub gave with the node's identity; the Hub saves it and fetches the device after."""
         if (physical_id := await self._resolve_node_device_id(node)) is None:
             raise MatterUnexpectedError(
                 f"Node {node.node_id} reports neither a SerialNumber nor a UniqueID, and its attestation certificate "
@@ -472,54 +472,6 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         draft.available = node.available
         # Manufacturer-provided, read-only description (BasicInformation product label).
         draft.description = getattr(node.device_info, "productLabel", None) or None
-        # a record the user picked brings its old parameters: the node's own replace them
-        draft.parameters = []
-
-        for endpoint_id, endpoint in node.endpoints.items():
-            for cluster_id, cluster in endpoint.clusters.items():
-                if hasattr(cluster, "Commands"):
-                    for parameter in self._mapper.parse_commands(physical_id, endpoint_id, cluster_id, cluster, node):
-                        draft.parameters.append(MatterParameterState(**parameter.__dict__, value=None))
-
-                if hasattr(cluster, "Attributes"):
-                    for parameter in self._mapper.parse_attributes(
-                        physical_id, endpoint_id, cluster_id, cluster, endpoint, node
-                    ):
-                        attribute_id = parameter.integration_data.attribute_id
-                        if attribute_id is None:
-                            raise MatterUnexpectedError(
-                                f"Attribute parameter {parameter.name!r} has no attribute_id "
-                                f"(endpoint {endpoint_id}, cluster {cluster_id})"
-                            )
-                        value = node.get_attribute_value(endpoint_id, cluster_id, attribute_id)
-                        draft.parameters.append(
-                            MatterParameterState(
-                                **parameter.__dict__,
-                                value=self._mapper.attribute_value(cluster_id, attribute_id, value),
-                            )
-                        )
-
-        main_parameter, default_value = self._get_main_parameter(draft.physical_id, node, draft.parameters)
-        draft.main_parameter = main_parameter.id if main_parameter is not None else None
-        if main_parameter is not None and default_value is not None:
-            if main_parameter.integration_data.type is MatterParameterTypeEnum.attribute:
-                main_parameter.default_value = self._mapper.normalize_value(default_value)
-            elif isinstance(default_value, dict):
-                # A command main parameter is tapped with a fixed argument set (a dict).
-                main_parameter.integration_data.default_arguments = default_value
-            else:
-                raise MatterUnexpectedError(
-                    f"Command main parameter {main_parameter.id} expected dict default arguments, "
-                    f"got {type(default_value).__name__}: {default_value!r}"
-                )
-        if main_parameter is not None and main_parameter.data_type is ParameterDataType.struct:
-            # A struct is a one-tap main parameter only with a default_value: the id-keyed
-            # arguments a tap sends.
-            arguments = main_parameter.integration_data.default_arguments or {}
-            main_parameter.default_value = {
-                str(f.id): arguments[f.name] for f in main_parameter.fields or () if f.name in arguments
-            }
-
         draft.integration_data.node_id = node.node_id
         self._majordom_descoveries.pop(discovery.id, None)
         # Not offered while the Hub saves the device (it fetches it then): one it never saves is offered as it is
@@ -559,21 +511,23 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
     async def unpair(self, device: MatterDevice):
         client = self._require_matter_client()
-        self._subscribed.pop(device.physical_id, None)
-        self._node_availability.pop(device.physical_id, None)
+        node = next((node for node in client.get_nodes() if node.node_id == device.node_id), None)
         if device.node_id in self._unsaved_pairings:
             # The Hub's rollback of a pairing it didn't save: the node stays on the fabric, offered at once to retry
             self._cancel_unsaved_pairing(device.node_id)
-            for node in client.get_nodes():
-                if node.node_id == device.node_id:
-                    await self._offer_fabric_node(node)
+            if node is not None:
+                await self._offer_fabric_node(node)
             return
         if self._fabric_discovery_id(device.node_id) in self._majordom_descoveries:
             return  # rolled back already: offered as its fabric node, not a device to remove
         # a device that never finished commissioning (or that matterjs-server lost) has no node to remove
-        if any(node.node_id == device.node_id for node in client.get_nodes()):
+        if node is not None:
+            if not node.available:  # removing it now would forget a node the device still holds the fabric of
+                raise DeviceUnreachableError(f"Matter node {device.node_id} doesn't answer")
             with _server_call("the unpairing"):
                 await client.remove_node(device.node_id)
+        self._subscribed.pop(device.physical_id, None)
+        self._node_availability.pop(device.physical_id, None)
 
     async def identify(self, device: MatterDevice):
         command = Identify.Commands.Identify()
@@ -583,36 +537,69 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 if node.has_cluster(3, endpoint_id):
                     await self._require_matter_client().send_device_command(device.node_id, endpoint_id, command)
 
-    async def fetch(self, device: MatterDevice):
+    async def fetch(self, device: MatterDevice) -> MatterDeviceState | None:
         self._cancel_unsaved_pairing(device.node_id)
         self._majordom_descoveries.pop(self._fabric_discovery_id(device.node_id), None)
         node = self._require_node(device)
         self._subscription(device.physical_id, node)
         if not node.available:
-            return  # asleep or away: the availability callback tells the Hub once it answers
+            return None  # asleep or away: the availability callback tells the Hub once it answers
+        state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
+        self._read_parameters(state, node)
+        return state
 
-        events = []
+    def _read_parameters(self, state: MatterDeviceState, node: MatterNode):
+        """Maps the node's clusters into the parameters of ``state``, with their current values, and picks its main
+        parameter; those the device refused (``black_list``) are left out."""
+        physical_id = state.physical_id
+        parameters: list[ParameterState[MatterParameterIntegrationData]] = []
         for endpoint_id, endpoint in node.endpoints.items():
             for cluster_id, cluster in endpoint.clusters.items():
-                if not hasattr(cluster, "Attributes"):
-                    continue
-                for _, attribute in inspect.getmembers(cluster.Attributes, inspect.isclass):
-                    if not issubclass(attribute, ClusterAttributeDescriptor):
-                        continue
-                    attribute_id = getattr(attribute, "attribute_id", -1)
-                    value = node.get_attribute_value(endpoint_id, cluster_id, attribute_id)
-                    parameter_id = self._mapper.attribute_parameter_uuid(
-                        device.physical_id, endpoint_id, cluster_id, attribute_id
-                    )
-                    events.append(
-                        DeviceParameterChange(
-                            physical_id=device.physical_id,
-                            parameter_id=parameter_id,
-                            value=self._mapper.attribute_value(cluster_id, attribute_id, value),
-                        )
-                    )
+                if hasattr(cluster, "Commands"):
+                    for parameter in self._mapper.parse_commands(physical_id, endpoint_id, cluster_id, cluster, node):
+                        parameters.append(MatterParameterState(**parameter.__dict__, value=None))
 
-        await self.output.controller_did_receive_events(self, events)
+                if hasattr(cluster, "Attributes"):
+                    for parameter in self._mapper.parse_attributes(
+                        physical_id, endpoint_id, cluster_id, cluster, endpoint, node
+                    ):
+                        attribute_id = parameter.integration_data.attribute_id
+                        if attribute_id is None:
+                            raise MatterUnexpectedError(
+                                f"Attribute parameter {parameter.name!r} has no attribute_id "
+                                f"(endpoint {endpoint_id}, cluster {cluster_id})"
+                            )
+                        value = node.get_attribute_value(endpoint_id, cluster_id, attribute_id)
+                        parameters.append(
+                            MatterParameterState(
+                                **parameter.__dict__,
+                                value=self._mapper.attribute_value(cluster_id, attribute_id, value),
+                            )
+                        )
+
+        black_list = set(state.integration_data.black_list)
+        parameters = [parameter for parameter in parameters if parameter.id not in black_list]
+        main_parameter, default_value = self._get_main_parameter(physical_id, node, parameters)
+        state.main_parameter = main_parameter.id if main_parameter is not None else None
+        if main_parameter is not None and default_value is not None:
+            if main_parameter.integration_data.type is MatterParameterTypeEnum.attribute:
+                main_parameter.default_value = self._mapper.normalize_value(default_value)
+            elif isinstance(default_value, dict):
+                # A command main parameter is tapped with a fixed argument set (a dict).
+                main_parameter.integration_data.default_arguments = default_value
+            else:
+                raise MatterUnexpectedError(
+                    f"Command main parameter {main_parameter.id} expected dict default arguments, "
+                    f"got {type(default_value).__name__}: {default_value!r}"
+                )
+        if main_parameter is not None and main_parameter.data_type is ParameterDataType.struct:
+            # A struct is a one-tap main parameter only with a default_value: the id-keyed
+            # arguments a tap sends.
+            arguments = main_parameter.integration_data.default_arguments or {}
+            main_parameter.default_value = {
+                str(f.id): arguments[f.name] for f in main_parameter.fields or () if f.name in arguments
+            }
+        state.parameters = parameters
 
     async def send_command(self, command: DeviceCommand, device: MatterDevice, parameter: MatterParameter):
         try:
@@ -661,11 +648,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
             exception_class, message = match
             async with self.platform.device_repository(self) as device_repository:
-                device_state = await device_repository.state(physical_id=device.physical_id, as_=MatterDeviceState)
-                if device_state is not None:
-                    # state() returns None only if the device was unpaired/removed out from under us;
+                if await device_repository.get(physical_id=device.physical_id) is not None:
+                    # get() returns None only if the device was unpaired/removed out from under us;
                     # nothing to prune then — just surface the original command error below.
-                    device_state.parameters = [p for p in device_state.parameters if p.id != parameter.id]
+                    # The next fetch leaves the parameter out: the Hub drops it then.
                     device.integration_data.black_list.append(parameter.id)
                     await device_repository.save(device)
                 else:

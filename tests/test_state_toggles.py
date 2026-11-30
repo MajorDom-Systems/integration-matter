@@ -69,14 +69,17 @@ async def _pair(
         while not controller.discoveries:
             await asyncio.sleep(0.02)
     discovery = next(iter(controller.discoveries.values()))
-    state = await controller.pair_device(
+    draft = await controller.pair_device(
         discovery, draft_for(discovery), ProvidedCredentials(type=CredentialsType.code, value="20202021")
     )
     async with controller.platform.device_repository(controller) as repo:
-        await repo.save(state)
-        device = await repo.get(physical_id=state.physical_id, as_=MatterDevice)
+        await repo.save(draft)
+        device = await repo.get(physical_id=draft.physical_id, as_=MatterDevice)
     assert device is not None
-    await controller.fetch(device)  # the Hub's last step: it follows the device
+    state = await controller.fetch(device)  # the Hub's last step: it reads the device and saves what it read
+    assert state is not None
+    async with controller.platform.device_repository(controller) as repo:
+        await repo.save(state)
     return controller, fake, device, state
 
 

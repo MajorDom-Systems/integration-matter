@@ -21,6 +21,7 @@ import pytest_asyncio
 from majordom_integration_sdk import (
     AbstractController,
     DeviceIdTakenError,
+    DeviceUnreachableError,
     Endpoint,
     IntegrationError,
     Peripherals,
@@ -35,7 +36,7 @@ from matter_server.client.models.node import MatterNode
 from matter_server.common.errors import UnknownError
 
 from majordom_matter import MatterController
-from majordom_matter.exceptions import MatterConnectionError, MatterUnexpectedError
+from majordom_matter.exceptions import MatterConnectionError, MatterUnexpectedError, MatterUnsupportedParameter
 from majordom_matter.mapper import MatterMapper
 from majordom_matter.model import MatterDevice, MatterDeviceIntegrationData, MatterDeviceState, MatterParameterTypeEnum
 from majordom_matter.testing import FakeMatterClient, FakeMatterServer, draft_for, load_on_off_light_node
@@ -79,14 +80,18 @@ async def _commission(controller) -> UUID:
 
 
 async def _pair(controller, discovery: Discovery, credentials: ProvidedCredentials | None) -> MatterDeviceState:
-    """The Hub's side of a pairing: the draft goes in, then it saves what comes back, connects and fetches."""
+    """The Hub's side of a pairing: the draft goes in, then it saves what comes back, connects, fetches and saves
+    what the fetch read."""
     draft = await controller.pair_device(discovery, draft_for(discovery), credentials)
     async with controller.platform.device_repository(controller) as repo:
         await repo.save(draft)
     if draft.available:
         await controller.output.controller_did_connect_device(controller, physical_id=draft.physical_id)
-    await controller.fetch(draft)
-    return draft
+    if (read := await controller.fetch(draft)) is None:
+        return draft
+    async with controller.platform.device_repository(controller) as repo:
+        await repo.save(read)
+    return read
 
 
 async def test_discovers_the_canned_node(controller):
@@ -151,15 +156,22 @@ async def test_unpair_removes_the_node(controller):
     assert FAKE_NODE_ID in ctrl._matter_client.removed_nodes
 
 
-async def test_fetch_emits_events(controller):
+async def test_fetch_returns_the_read_device_and_reports_nothing(controller):
+    from chip.clusters.Objects import OnOff
+
     ctrl, output = controller
     device_id = await _commission(ctrl)
     async with ctrl.platform.device_repository(ctrl) as repo:
         device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    ctrl._matter_client.fire_attribute_update("13/6/0", True)
 
     before = len(output.events)
-    await ctrl.fetch(device)
-    assert len(output.events) > before, "fetch should emit a DeviceParameterChange per attribute"
+    read = await ctrl.fetch(device)
+    assert len(output.events) == before, "fetch returns what it read: events are for changes the device starts"
+    assert read is not None and (read.id, read.physical_id, read.available) == (device.id, device_id, True)
+    on_off = ctrl._mapper.attribute_parameter_uuid(device_id, 13, OnOff.id, OnOff.Attributes.OnOff.attribute_id)
+    assert read.parameters_dict[on_off].value is True
+    assert read.main_parameter in read.parameters_dict
 
 
 async def test_identify_sends_identify_command(controller):
@@ -422,9 +434,7 @@ async def test_fetch_normalizes_values_like_the_subscription(controller):
     ctrl._matter_client.fire_attribute_update("0/49/6", b"\x01\x02\xff")  # bytes
     await _wait(lambda: any(e.parameter_id == last_network_id for e in output.events))
     subscribed = next(e.value for e in output.events if e.parameter_id == last_network_id)
-    before = len(output.events)
-    await ctrl.fetch(device)
-    fetched = {e.parameter_id: e.value for e in output.events[before:]}
+    fetched = {p.id: p.value for p in (await ctrl.fetch(device)).parameters}
 
     assert fetched[last_network_id] == subscribed == "AQL/"
     assert fetched[server_list] == [29, 31, 40, 42, 48, 49, 50, 51, 52, 60, 62, 63, 64]
@@ -449,9 +459,7 @@ async def test_subscription_parses_raw_json_like_fetch(controller):
     ctrl._matter_client.fire_attribute_update("0/40/19", {"0": 4, "1": 3})
     await _wait(lambda: subscribed(capability_minima) is not None)
     pushed = subscribed(capability_minima)
-    before = len(output.events)
-    await ctrl.fetch(device)
-    fetched = {e.parameter_id: e.value for e in output.events[before:]}
+    fetched = {p.id: p.value for p in (await ctrl.fetch(device)).parameters}
     assert pushed == fetched[capability_minima]
     assert fetched[capability_minima] == {"caseSessionsPerFabric": 4, "subscriptionsPerFabric": 3}
 
@@ -1107,7 +1115,8 @@ async def test_a_pairing_reports_and_saves_nothing_it_is_the_hubs_to_do(controll
     )
     node = cast(FakeMatterClient, ctrl._matter_client).get_node(FAKE_NODE_ID)
     assert draft.physical_id == ctrl._node_device_id(node)
-    assert draft.integration_data.node_id == FAKE_NODE_ID and draft.parameters and draft.available
+    assert draft.integration_data.node_id == FAKE_NODE_ID and draft.available
+    assert draft.parameters == [] and draft.main_parameter is None  # fetch reads them, once the Hub saved it
     assert output.connected_devices == [] and output.events == []
     async with ctrl.platform.device_repository(ctrl) as repo:
         assert await repo.get(physical_id=draft.physical_id) is None
@@ -1118,11 +1127,8 @@ async def test_a_failure_after_the_commissioning_leaves_the_node_on_the_fabric_t
     await _wait(lambda: bool(ctrl.discoveries))
     (discovery,) = ctrl.discoveries.values()
 
-    def broken(*args: Any):
-        raise MatterUnexpectedError("mapping failed")
-
     with monkeypatch.context() as patched:
-        patched.setattr(MatterController, "_get_main_parameter", broken)
+        patched.setattr(MatterController, "_resolve_node_device_id", AsyncMock(return_value=None))
         with pytest.raises(MatterUnexpectedError):
             await ctrl.pair_device(
                 discovery, draft_for(discovery), ProvidedCredentials(type=CredentialsType.code, value="20202021")
@@ -1271,8 +1277,51 @@ async def test_fetch_of_a_node_that_does_not_answer_is_not_a_failure(controller)
         device = await repo.get(physical_id=device_id, as_=MatterDevice)
     ctrl._matter_client.get_node(FAKE_NODE_ID).node_data.available = False
     output.events.clear()
-    await ctrl.fetch(device)
+    assert await ctrl.fetch(device) is None  # the Hub keeps what it has
     assert output.events == []
+
+
+async def test_unpair_of_a_node_that_does_not_answer_changes_nothing(controller):
+    ctrl, output = controller
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    client = cast(FakeMatterClient, ctrl._matter_client)
+    client.get_node(FAKE_NODE_ID).node_data.available = False
+
+    with pytest.raises(DeviceUnreachableError):
+        await ctrl.unpair(device)
+    assert client.removed_nodes == [] and FAKE_NODE_ID in {node.node_id for node in client.get_nodes()}
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        assert await repo.get(physical_id=device_id) is not None
+
+    client.get_node(FAKE_NODE_ID).node_data.available = True
+    await ctrl.fetch(device)  # the device kept: still followed once, not twice
+    output.events.clear()
+    client.fire_attribute_update("13/6/0", True)
+    await _wait(lambda: bool(output.events))
+    await asyncio.sleep(0.05)
+    assert len(output.events) == 1
+
+
+async def test_a_parameter_the_device_refuses_is_left_out_of_the_next_fetch(controller, monkeypatch):
+    ctrl, _ = controller
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+        state = await repo.state(physical_id=device_id, as_=MatterDeviceState)
+    toggle = next(p for p in state.parameters if p.integration_data.type is MatterParameterTypeEnum.command)
+    refuse = AsyncMock(side_effect=UnknownError("Unsupported command (0x81)"))
+    monkeypatch.setattr(ctrl._matter_client, "send_device_command", refuse)
+
+    with pytest.raises(MatterUnsupportedParameter):
+        await ctrl.send_command(DeviceCommand(device_id=device_id, parameter_id=toggle.id, value=None), device, toggle)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+        assert (await repo.state(physical_id=device_id)).parameters_dict.keys() == state.parameters_dict.keys()
+    assert device.integration_data.black_list == [toggle.id]
+    read = await ctrl.fetch(device)
+    assert toggle.id not in read.parameters_dict and read.parameters_dict.keys() < state.parameters_dict.keys()
 
 
 async def test_hand_overs_in_place_leave_no_ended_tasks_behind(controller):

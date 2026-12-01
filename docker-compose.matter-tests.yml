@@ -7,7 +7,7 @@
 services:
   matter-server:
     # same digest as majordom_matter/config.py; bump both together
-    image: ghcr.io/matter-js/matterjs-server@sha256:3c4779a606d49d8ad5a628b448057812e1a450e90faf30f7e2b2c287d4758e30
+    image: ghcr.io/matter-js/matterjs-server@sha256:5591f9f65926ca4b13b34cfd9c9888cb9d9ee9f147fe0b04c8e025cbeeee0eb7
     user: "0:0"  # the image's own uid 1000 can't write the bind-mounted ./matter_data
     restart: unless-stopped
     privileged: true

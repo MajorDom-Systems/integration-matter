@@ -21,8 +21,8 @@ def matterjs_server() -> Service:
         ],
         ports={"api": 5580},
         compose={
-            # :dev pinned by digest (2026-10-08); bump on purpose
-            "image": "ghcr.io/matter-js/matterjs-server@sha256:bcaacf6b2b2df9ce2b929ad7469d5380a4d627f05f790e201d127e8b65af5b0e",  # noqa: E501
+            # 1.6.1 pinned by digest (stable, 2026-11-25: matter.js 0.18.1 redacts secrets in its logs); bump on purpose
+            "image": "ghcr.io/matter-js/matterjs-server@sha256:5591f9f65926ca4b13b34cfd9c9888cb9d9ee9f147fe0b04c8e025cbeeee0eb7",  # noqa: E501
             "network_mode": "host",
             "userns_mode": "host",
             "user": "{host.uid}:{host.gid}",  # its data folder belongs to the hub

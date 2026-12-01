@@ -44,6 +44,10 @@ async def _start_mvd(device_type: str = "on-off-light") -> subprocess.Popen:
             "4",
             "--interface-id",
             "eth0",
+            # chef's default /tmp/chip_kvs is shared by every MVD: a fabric one device keeps (a local-only
+            # removal) would boot all later devices already commissioned, never advertised for discovery
+            "--KVS",
+            str(Path(tempfile.mkdtemp()) / "chip_kvs"),
         ],
         stdout=subprocess.DEVNULL,
         stderr=stderr_file,

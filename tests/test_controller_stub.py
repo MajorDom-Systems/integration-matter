@@ -59,6 +59,7 @@ async def controller(monkeypatch):
     monkeypatch.setattr("majordom_matter.controller.MatterClient", partial(FakeMatterClient, server=FakeMatterServer()))
     monkeypatch.setattr(MatterController, "_RECONNECT_DELAY", 0.01)
     monkeypatch.setattr(MatterController, "_UNREACHABLE_AFTER", 0.0)  # at the first failed reconnect
+    monkeypatch.setattr(MatterController, "_NEW_NODE_SETTLE", 0.0)
     controller = _matter(build_test_platform())
     await controller.start()
     yield controller, controller.output
@@ -154,6 +155,39 @@ async def test_unpair_removes_the_node(controller):
 
     await ctrl.unpair(device)
     assert FAKE_NODE_ID in ctrl._matter_client.removed_nodes
+
+
+async def test_unpair_right_after_pairing_waits_for_the_node_to_settle(controller, monkeypatch):
+    ctrl, _output = controller
+    monkeypatch.setattr(MatterController, "_NEW_NODE_SETTLE", 0.3)
+    loop = asyncio.get_running_loop()
+    pairing_started = loop.time()
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    removed_at: list[float] = []
+    client = cast(FakeMatterClient, ctrl._matter_client)
+    remove_node = client.remove_node
+
+    async def timed_remove_node(node_id: int):
+        removed_at.append(loop.time())
+        await remove_node(node_id)
+
+    monkeypatch.setattr(client, "remove_node", timed_remove_node)
+    await ctrl.unpair(device)
+    assert removed_at and removed_at[0] - pairing_started >= 0.3 and client.removed_nodes == [FAKE_NODE_ID]
+
+
+async def test_unpair_long_after_pairing_does_not_wait(controller, monkeypatch):
+    ctrl, _output = controller
+    monkeypatch.setattr(MatterController, "_NEW_NODE_SETTLE", 0.3)
+    device_id = await _commission(ctrl)
+    await asyncio.sleep(0.3)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    async with asyncio.timeout(0.1):
+        await ctrl.unpair(device)
+    assert ctrl._matter_client.removed_nodes == [FAKE_NODE_ID]
 
 
 async def test_fetch_returns_the_read_device_and_reports_nothing(controller):

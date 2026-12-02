@@ -111,6 +111,9 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     _RECONNECT_DELAY = 1.0  # doubles per attempt until a connection holds, up to _RECONNECT_DELAY_MAX
     _RECONNECT_DELAY_MAX = 30.0
     _UNREACHABLE_AFTER = 15.0  # of outage before the user hears of it: a container recreated on purpose is back by then
+    # matterjs-server shows a fresh node available before its first subscription is up, and removes a node without
+    # one locally only, leaving the device holding our fabric. Measured to subscription: Thread 1.6-1.8 s, IP < 0.1 s
+    _NEW_NODE_SETTLE = 3.0
     # an outage is over only once a reconnect held this long, so drops in a row add up: a matterjs-server that sends its
     # node list and drops every time is reported
     _STABLE_CONNECTION = STABLE_RUN
@@ -155,6 +158,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._background_tasks: list[asyncio.Task] = []
         self._node_availability: dict[UUID, bool] = {}
         self._unsaved_pairings: dict[int, asyncio.Task[None]] = {}  # by node id: waiting for the Hub's fetch
+        self._commissioned_at: dict[int, float] = {}  # by node id: loop time, see _NEW_NODE_SETTLE
         self._subscribed: dict[UUID, MatterClient] = {}  # the client each device's callbacks are on
         self._matter_client_session = ClientSession()
         listener = await self._connect()
@@ -450,6 +454,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             return await self._fill_draft(discovery, draft, node)
         with _server_call("the pairing"):
             commissioned = await self._commission_discovery(discovery, credentials)
+        self._commissioned_at[commissioned.node_id] = asyncio.get_running_loop().time()
         node = client.get_node(commissioned.node_id)
         try:
             return await self._fill_draft(discovery, draft, node)
@@ -524,6 +529,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         if node is not None:
             if not node.available:  # removing it now would forget a node the device still holds the fabric of
                 raise DeviceUnreachableError(f"Matter node {device.node_id} doesn't answer")
+            if (commissioned_at := self._commissioned_at.pop(device.node_id, None)) is not None:
+                await asyncio.sleep(commissioned_at + self._NEW_NODE_SETTLE - asyncio.get_running_loop().time())
             with _server_call("the unpairing"):
                 await client.remove_node(device.node_id)
         self._subscribed.pop(device.physical_id, None)

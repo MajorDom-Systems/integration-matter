@@ -174,4 +174,8 @@ MATTER_HA_ATTRIBUTE_UX: dict[tuple[int, int], tuple[str, str, str]] = {
     (0x0430, 0x0001): ("user", "sensor", "percentage"),
     (0x0551, 0x0016): ("setting", "control", "plain"),
     (0x0556, 0x0001): ("setting", "control", "plain"),
+    (0x0B06, 0x0000): ("setting", "sensor", "plain"),
+    (0x0B06, 0x0001): ("setting", "sensor", "plain"),
+    (0x0B06, 0x0002): ("setting", "sensor", "plain"),
+    (0x0B06, 0x0003): ("setting", "sensor", "plain"),
 }

@@ -20,7 +20,9 @@ jobs:
       stable-branch: master
       # ecdsa PYSEC-2026-1325 (Minerva timing attack) is unfixed upstream and only reachable
       # transitively via the Matter/chip stack — accept it for the release audit.
-      audit-args: "--ignore-vuln PYSEC-2026-1325"
+      # orjson PYSEC-2026-4403..4406 (key-cache collision, dumps memory safety) are unfixed upstream with an
+      # unresponsive maintainer; reached only via LAN JSON. Accepted until upstream ships a fix.
+      audit-args: "--ignore-vuln PYSEC-2026-1325 --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406"
       # dev-branch: develop
       # The QA matrix, in place of the team standard ["3.12", "3.13"]: the SDK needs 3.13.
       python-versions: '["3.13"]'

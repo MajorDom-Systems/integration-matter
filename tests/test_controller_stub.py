@@ -20,10 +20,14 @@ import pytest
 import pytest_asyncio
 from majordom_integration_sdk import (
     AbstractController,
+    CommandRejectedError,
     DeviceIdTakenError,
+    DeviceNotFoundError,
     DeviceUnreachableError,
     Endpoint,
     IntegrationError,
+    IntegrationUnavailableError,
+    InvalidCommandError,
     Peripherals,
     Platform,
     WifiCredentials,
@@ -31,12 +35,12 @@ from majordom_integration_sdk import (
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import CredentialsOption, CredentialsType, Discovery, ProvidedCredentials
 from majordom_integration_sdk.testing import RecordingControllerOutput, build_test_platform
-from matter_server.client.exceptions import CannotConnect, InvalidState
+from matter_server.client.exceptions import CannotConnect, InvalidState, NotConnected
 from matter_server.client.models.node import MatterNode
-from matter_server.common.errors import UnknownError
+from matter_server.common.errors import NodeNotExists, NodeNotReady, UnknownError
 
 from majordom_matter import MatterController
-from majordom_matter.exceptions import MatterConnectionError, MatterUnexpectedError, MatterUnsupportedParameter
+from majordom_matter.exceptions import MatterUnexpectedError
 from majordom_matter.mapper import MatterMapper
 from majordom_matter.model import MatterDevice, MatterDeviceIntegrationData, MatterDeviceState, MatterParameterTypeEnum
 from majordom_matter.testing import FakeMatterClient, FakeMatterServer, draft_for, load_on_off_light_node
@@ -845,7 +849,7 @@ async def test_a_matter_server_gone_before_it_is_ready_fails_the_start(monkeypat
     monkeypatch.setattr("majordom_matter.controller.MatterClient", GoneAtOnce)
     controller = _matter(build_test_platform())
 
-    with pytest.raises(MatterConnectionError):
+    with pytest.raises(IntegrationUnavailableError):
         await asyncio.wait_for(controller.start(), 2)
     await controller.stop()  # as the runtime does after a failed start
 
@@ -948,7 +952,7 @@ async def test_a_stopped_matter_says_it_isnt_started(controller):
     await _wait(lambda: bool(ctrl.discoveries))
     discovery = next(iter(ctrl.discoveries.values()))
     await ctrl.stop()
-    with pytest.raises(MatterConnectionError):
+    with pytest.raises(IntegrationUnavailableError):
         await ctrl.pair_device(
             discovery, draft_for(discovery), ProvidedCredentials(type=CredentialsType.code, value="20202021")
         )
@@ -1032,7 +1036,7 @@ async def test_a_pairing_cut_short_by_a_lost_matterjs_server_says_why(controller
     ctrl, _ = controller
     pairing = await _pairing_in_flight(ctrl)
     cast(FakeMatterClient, ctrl._matter_client).lose_server()  # the client cancels the calls waiting for an answer
-    with pytest.raises(MatterConnectionError, match="ended during the pairing"):  # the app says why
+    with pytest.raises(IntegrationUnavailableError, match="ended during the pairing"):  # the app says why
         await pairing
 
 
@@ -1066,7 +1070,7 @@ async def test_a_call_cut_short_by_a_lost_matterjs_server_says_why(controller, c
     waiting = asyncio.create_task(calls[call]())
     await asyncio.sleep(0.05)
     server.lose()  # the client cancels the calls waiting for an answer
-    with pytest.raises(MatterConnectionError, match=f"ended during {during}$"):
+    with pytest.raises(IntegrationUnavailableError, match=f"ended during {during}$"):
         await waiting
 
 
@@ -1348,7 +1352,7 @@ async def test_a_parameter_the_device_refuses_is_left_out_of_the_next_fetch(cont
     refuse = AsyncMock(side_effect=UnknownError("Unsupported command (0x81)"))
     monkeypatch.setattr(ctrl._matter_client, "send_device_command", refuse)
 
-    with pytest.raises(MatterUnsupportedParameter):
+    with pytest.raises(CommandRejectedError):
         await ctrl.send_command(DeviceCommand(device_id=device_id, parameter_id=toggle.id, value=None), device, toggle)
     async with ctrl.platform.device_repository(ctrl) as repo:
         device = await repo.get(physical_id=device_id, as_=MatterDevice)
@@ -1356,6 +1360,87 @@ async def test_a_parameter_the_device_refuses_is_left_out_of_the_next_fetch(cont
     assert device.integration_data.black_list == [toggle.id]
     read = await ctrl.fetch(device)
     assert toggle.id not in read.parameters_dict and read.parameters_dict.keys() < state.parameters_dict.keys()
+
+
+async def _tap_toggle(ctrl):
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+        state = await repo.state(physical_id=device_id, as_=MatterDeviceState)
+    toggle = next(p for p in state.parameters if p.integration_data.type is MatterParameterTypeEnum.command)
+    return device, toggle
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        (NodeNotReady("not ready"), DeviceUnreachableError),
+        (NodeNotExists("gone"), DeviceNotFoundError),
+        (NotConnected("closed"), IntegrationUnavailableError),
+        (UnknownError("Busy (0x9c)"), CommandRejectedError),
+    ],
+)
+async def test_send_command_hands_a_library_error_on_as_its_device_error_family(
+    controller, monkeypatch, raised, expected
+):
+    ctrl, _ = controller
+    device, toggle = await _tap_toggle(ctrl)
+    monkeypatch.setattr(ctrl._matter_client, "send_device_command", AsyncMock(side_effect=raised))
+
+    with pytest.raises(expected) as caught:
+        await ctrl.send_command(DeviceCommand(device_id=device.id, parameter_id=toggle.id, value=None), device, toggle)
+    assert caught.value.__cause__ is raised
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        assert (await repo.get(physical_id=device.physical_id, as_=MatterDevice)).integration_data.black_list == []
+
+
+async def test_send_command_to_an_unknown_node_is_device_not_found(controller):
+    ctrl, _ = controller
+    device, toggle = await _tap_toggle(ctrl)
+    device.integration_data.node_id += 1
+    with pytest.raises(DeviceNotFoundError):
+        await ctrl.send_command(DeviceCommand(device_id=device.id, parameter_id=toggle.id, value=None), device, toggle)
+
+
+async def test_send_command_with_a_stopped_matter_is_integration_unavailable(controller):
+    ctrl, _ = controller
+    device, toggle = await _tap_toggle(ctrl)
+    await ctrl.stop()
+    with pytest.raises(IntegrationUnavailableError):
+        await ctrl.send_command(DeviceCommand(device_id=device.id, parameter_id=toggle.id, value=None), device, toggle)
+
+
+async def test_send_command_to_a_missing_endpoint_or_command_is_invalid(controller):
+    ctrl, _ = controller
+    device, toggle = await _tap_toggle(ctrl)
+    command = DeviceCommand(device_id=device.id, parameter_id=toggle.id, value=None)
+
+    missing_command = toggle.model_copy(deep=True)
+    missing_command.integration_data.command_id = 0x7FFF
+    with pytest.raises(InvalidCommandError, match="not found"):
+        await ctrl.send_command(command, device, missing_command)
+
+    missing_endpoint = toggle.model_copy(deep=True)
+    missing_endpoint.integration_data.endpoint_id = 99
+    with pytest.raises(InvalidCommandError, match="Endpoint 99"):
+        await ctrl.send_command(command, device, missing_endpoint)
+
+
+async def test_send_command_to_a_missing_attribute_is_invalid(controller):
+    ctrl, _ = controller
+    device, _ = await _tap_toggle(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        state = await repo.state(physical_id=device.physical_id, as_=MatterDeviceState)
+    attribute = next(
+        p
+        for p in state.parameters
+        if p.integration_data.type is MatterParameterTypeEnum.attribute and p.role.value == "control"
+    ).model_copy(deep=True)
+    attribute.integration_data.attribute_id = 0x7FFF
+    with pytest.raises(InvalidCommandError, match="Attribute"):
+        await ctrl.send_command(
+            DeviceCommand(device_id=device.id, parameter_id=attribute.id, value=1), device, attribute
+        )
 
 
 async def test_hand_overs_in_place_leave_no_ended_tasks_behind(controller):

@@ -13,8 +13,12 @@ from chip.clusters.Objects import ClosureControl, Identify, OperationalCredentia
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
+    CommandRejectedError,
+    DeviceNotFoundError,
     DeviceUnreachableError,
     IntegrationError,
+    IntegrationUnavailableError,
+    InvalidCommandError,
     Need,
     NoSettings,
     PeripheralChange,
@@ -28,18 +32,13 @@ from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterRole, ParameterVisibility
 from matter_server.client.exceptions import InvalidState, NotConnected, TransportError
 from matter_server.client.models.node import MatterNode
-from matter_server.common.errors import UnknownError
+from matter_server.common.errors import NodeNotExists, NodeNotReady, NodeNotResolving, SDKStackError, UnknownError
 from matter_server.common.models import CommissionableNodeData, EventType, MatterNodeData
 
 from majordom_matter.ble_delegate import MatterServerBLEDelegate
 from majordom_matter.client import MatterClient
 
-from .exceptions import (
-    MatterConnectionError,
-    MatterNotFoundParameter,
-    MatterUnexpectedError,
-    MatterUnsupportedParameter,
-)
+from .exceptions import MatterUnexpectedError
 from .mapper import MatterMapper
 from .matter_spec import (
     CLOSURE_MAIN_STATE,
@@ -69,7 +68,7 @@ def _server_call(call: str) -> Generator[None]:
     except asyncio.CancelledError:
         if (task := asyncio.current_task()) and task.cancelling():
             raise
-        raise MatterConnectionError(f"The connection to matterjs-server ended during {call}") from None
+        raise IntegrationUnavailableError(f"The connection to matterjs-server ended during {call}") from None
 
 
 UNSAVED_PAIRING_TIMEOUT = (
@@ -118,7 +117,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     # node list and drops every time is reported
     _STABLE_CONNECTION = STABLE_RUN
     # what an outage raises: matterjs-server away, refusing the connection, or dropping it before it spoke
-    _CONNECTION_ERRORS = (TransportError, NotConnected, InvalidState, MatterConnectionError, ClientError, OSError)
+    _CONNECTION_ERRORS = (TransportError, NotConnected, InvalidState, IntegrationUnavailableError, ClientError, OSError)
+    # what send_command hands on as the device or matterjs-server not answering
+    _DEVICE_UNREACHABLE_ERRORS = (NodeNotReady, NodeNotResolving, SDKStackError)
+    _SERVER_UNAVAILABLE_ERRORS = (TransportError, NotConnected, InvalidState, ClientError)
 
     def __init__(self, platform: Platform, *, settings: NoSettings | None = None):
         super().__init__(platform, settings=settings)
@@ -331,7 +333,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             if not init_ready.is_set():
                 listener.cancel()
         if not init_ready.is_set():
-            raise MatterConnectionError("matterjs-server went away before it was ready")
+            raise IntegrationUnavailableError("matterjs-server went away before it was ready")
         # not before: start_listening would take the answer to a call made meanwhile (a hand-over) for its node dump
         self._matter_client = client
         return listener
@@ -615,12 +617,12 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             endpoint_id = parameter.integration_data.endpoint_id
             endpoint = node.endpoints.get(endpoint_id)
             if not endpoint:
-                raise MatterUnexpectedError(f"Endpoint {endpoint_id} not found on node {node.node_id}")
+                raise InvalidCommandError(f"Endpoint {endpoint_id} not found on node {node.node_id}")
 
             cluster_id = parameter.integration_data.cluster_id
             cluster = endpoint.clusters.get(cluster_id)
             if not cluster:
-                raise MatterUnexpectedError(f"Cluster {cluster_id} not found on endpoint {endpoint_id}")
+                raise InvalidCommandError(f"Cluster {cluster_id} not found on endpoint {endpoint_id}")
 
             with _server_call("the command"):
                 if parameter.integration_data.type is MatterParameterTypeEnum.command:
@@ -643,17 +645,16 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             error = str(e)
 
             error_map = {
-                "0x8b": (MatterNotFoundParameter, "not found on device"),
-                "0x81": (MatterUnsupportedParameter, "not supported by device"),
+                "0x8b": "not found on device",
+                "0x81": "not supported by device",
             }
 
-            match = next(((exc, msg) for code, (exc, msg) in error_map.items() if code in error), None)
-            if match is None:
+            message = next((msg for code, msg in error_map.items() if code in error), None)
+            if message is None:
                 # Unknown/unmapped Matter error (e.g. Busy 0x9c) — don't swallow it
                 logging.error(f"Command '{parameter.name}' failed with unmapped error: {error}")
-                raise
+                raise CommandRejectedError(f"Command '{parameter.name}' was rejected: {error}") from e
 
-            exception_class, message = match
             async with self.platform.device_repository(self) as device_repository:
                 if await device_repository.get(physical_id=device.physical_id) is not None:
                     # get() returns None only if the device was unpaired/removed out from under us;
@@ -667,7 +668,13 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                     )
 
             logging.error(f"Command '{parameter.name}' is {message} and will be removed")
-            raise exception_class(f"Command '{parameter.name}' failed: {message}") from None
+            raise CommandRejectedError(f"Command '{parameter.name}' failed: {message}") from e
+        except NodeNotExists as e:
+            raise DeviceNotFoundError(f"Node {device.node_id} not found") from e
+        except self._DEVICE_UNREACHABLE_ERRORS as e:
+            raise DeviceUnreachableError(f"Node {device.node_id} didn't answer") from e
+        except self._SERVER_UNAVAILABLE_ERRORS as e:
+            raise IntegrationUnavailableError("matterjs-server is unavailable") from e
 
     # -------------------------------------------------------------------------
     # Device -> Hub: discovery (mDNS / on-network)
@@ -883,7 +890,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
     def _require_matter_client(self) -> MatterClient:
         if not self._matter_client:
-            raise MatterConnectionError("Matter client is not started")
+            raise IntegrationUnavailableError("Matter client is not started")
         return self._matter_client
 
     def _node_device_id(self, node: MatterNode) -> UUID | None:
@@ -921,7 +928,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     def _require_node(self, device: MatterDevice) -> MatterNode:
         node = self._require_matter_client().get_node(device.node_id)
         if not node:
-            raise MatterUnexpectedError(f"Node for device {device.node_id} not found")
+            raise DeviceNotFoundError(f"Node {device.node_id} not found")
         return node
 
     async def _execute_cluster_command(
@@ -929,10 +936,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     ):
         command_id = parameter.integration_data.command_id
         if command_id is None or command_id < 0:
-            raise MatterUnexpectedError(f"Invalid command_id: {command_id}")
+            raise InvalidCommandError(f"Invalid command_id: {command_id}")
 
         if not hasattr(cluster, "Commands"):
-            return
+            raise InvalidCommandError(f"Cluster {cluster.id} has no commands")
 
         # A value-less send (e.g. tapping the main parameter) falls back to the arguments this
         # command was set up with as a main parameter — see integration_data.default_arguments.
@@ -963,6 +970,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 )
             return
 
+        raise InvalidCommandError(f"Command {command_id} not found on cluster {cluster.id}")
+
     @staticmethod
     def _state_toggle_command(node: MatterNode, endpoint_id: int, cluster, attribute_id: int, value) -> ClusterCommand:
         """The command that sets a read-only state attribute to `value` (see STATE_TOGGLE_ATTRIBUTES)."""
@@ -988,12 +997,12 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             OperationalState.Enums.OperationalStateEnum.kRunning,
             OperationalState.Enums.OperationalStateEnum.kPaused,
         ):
-            raise MatterUnexpectedError(
+            raise InvalidCommandError(
                 "OperationalState only pauses or resumes a running cycle; it never starts one from idle"
             )
         command_id = STATE_TOGGLE_COMMANDS[key].get(value)
         if command_id is None:
-            raise MatterUnexpectedError(f"{cluster.__class__.__name__} state {value!r} cannot be set from MajorDom")
+            raise InvalidCommandError(f"{cluster.__class__.__name__} state {value!r} cannot be set from MajorDom")
         return next(
             command_class
             for _, command_class in inspect.getmembers(cluster.Commands, inspect.isclass)
@@ -1004,11 +1013,11 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self, node, endpoint_id: int, cluster_id: int, parameter: MatterParameter, command: DeviceCommand
     ):
         if parameter.role != ParameterRole.control:
-            raise MatterUnexpectedError(f"Parameter '{parameter.name}' is not writable")
+            raise InvalidCommandError(f"Parameter '{parameter.name}' is not writable")
 
         attribute_path = f"{endpoint_id}/{cluster_id}/{parameter.integration_data.attribute_id}"
         if attribute_path not in node.node_data.attributes:
-            return
+            raise InvalidCommandError(f"Attribute {attribute_path} not found on node {node.node_id}")
 
         endpoint = node.endpoints[endpoint_id]
         cluster = endpoint.clusters[cluster_id]

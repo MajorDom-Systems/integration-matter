@@ -20,7 +20,7 @@ from chip.clusters.Objects import (
     ValveConfigurationAndControl,
     WindowCovering,
 )
-from majordom_integration_sdk import Endpoint, Peripherals
+from majordom_integration_sdk import Endpoint, InvalidCommandError, Peripherals
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import CredentialsType, ProvidedCredentials
 from majordom_integration_sdk.schemas.parameter import ParameterRole, ParameterVisibility, next_main_parameter_value
@@ -30,7 +30,6 @@ from matter_server.common.helpers.util import dataclass_from_dict
 from matter_server.common.models import MatterNodeData
 
 from majordom_matter import MatterController
-from majordom_matter.exceptions import MatterUnexpectedError
 from majordom_matter.model import MatterDevice, MatterDeviceState, MatterParameterTypeEnum
 from majordom_matter.testing import _FIXTURE, FakeMatterClient, draft_for
 
@@ -262,7 +261,7 @@ async def test_idle_operational_state_is_never_started(monkeypatch):
     try:
         main = _main(state)
         assert main.integration_data.type is MatterParameterTypeEnum.attribute
-        with pytest.raises(MatterUnexpectedError, match="never starts"):
+        with pytest.raises(InvalidCommandError, match="never starts"):
             await _tap(controller, fake, device, main)
         assert fake.sent_commands == []
     finally:
@@ -274,7 +273,7 @@ async def test_a_state_the_toggle_cannot_set_is_rejected(monkeypatch):
     controller, fake, device, state = await _pair(monkeypatch, node)
     try:
         main = _main(state)
-        with pytest.raises(MatterUnexpectedError, match="cannot be set"):
+        with pytest.raises(InvalidCommandError, match="cannot be set"):
             await controller.send_command(
                 DeviceCommand(device_id=device.id, parameter_id=main.id, value=3), device, main
             )

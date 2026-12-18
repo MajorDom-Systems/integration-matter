@@ -27,7 +27,13 @@ from majordom_integration_sdk import (
 from majordom_integration_sdk.capabilities import BLE_ROUTER, BLEDiscoveryInfo, BLERouter
 from majordom_integration_sdk.schemas.base import NonEmptyStr
 from majordom_integration_sdk.schemas.command import DeviceCommand
-from majordom_integration_sdk.schemas.device import CredentialsType, Discovery, ParameterState, ProvidedCredentials
+from majordom_integration_sdk.schemas.device import (
+    CredentialsType,
+    Discovery,
+    ParameterState,
+    ProductIdentity,
+    ProvidedCredentials,
+)
 from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterRole, ParameterVisibility
 from matter_server.client.exceptions import InvalidState, NotConnected, TransportError
@@ -236,6 +242,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=node.device_info.vendorName or str(node.device_info.vendorID),
             device_category=None,
             device_icon=None,
+            product=_node_product(node),
         )
 
     async def stop(self):
@@ -479,6 +486,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         draft.available = node.available
         # Manufacturer-provided, read-only description (BasicInformation product label).
         draft.description = getattr(node.device_info, "productLabel", None) or None
+        draft.product = _node_product(node)
         draft.integration_data.node_id = node.node_id
         self._majordom_descoveries.pop(discovery.id, None)
         # Not offered while the Hub saves the device (it fetches it then): one it never saves is offered as it is
@@ -554,6 +562,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         if not node.available:
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
+        state.product = _node_product(node)  # devices paired before it was known get it too
         self._read_parameters(state, node)
         return state
 
@@ -722,6 +731,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=f"Vendor {node.vendor_id}" if node.vendor_id else None,
             device_category=str(node.device_type),
             device_icon=None,
+            product=_product(node.vendor_id, node.product_id),
         )
         self._majordom_descoveries[discovery_id] = discovery
         await self.output.controller_did_receive_discovery(self, discovery)
@@ -790,6 +800,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=f"Vendor {vendor_id}",
             device_category=None,
             device_icon=None,
+            product=_product(vendor_id, product_id),
         )
         self._majordom_descoveries[discovery_id] = discovery
         await self.output.controller_did_receive_discovery(self, discovery)
@@ -1068,3 +1079,24 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                         return candidates[parameter_id], spec.default_params
                     spec = spec.fallback
         return None, None
+
+
+def _product(vendor_id: int | None, product_id: int | None, **fields: str | None) -> ProductIdentity:
+    """Ids in decimal, as the DCL (the Hub finds the picture through it) keys its models."""
+    return ProductIdentity(
+        namespace="matter",
+        vendor_id=str(vendor_id) if vendor_id else None,
+        product_id=str(product_id) if product_id else None,
+        **fields,
+    )
+
+
+def _node_product(node: MatterNode) -> ProductIdentity:
+    info = node.device_info
+    return _product(
+        info.vendorID,
+        info.productID,
+        model=info.productName or None,
+        manufacturer=info.vendorName or None,
+        product_url=getattr(info, "productURL", None) or None,
+    )

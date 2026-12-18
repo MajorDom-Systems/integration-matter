@@ -33,7 +33,13 @@ from majordom_integration_sdk import (
     WifiCredentials,
 )
 from majordom_integration_sdk.schemas.command import DeviceCommand
-from majordom_integration_sdk.schemas.device import CredentialsOption, CredentialsType, Discovery, ProvidedCredentials
+from majordom_integration_sdk.schemas.device import (
+    CredentialsOption,
+    CredentialsType,
+    Discovery,
+    ProductIdentity,
+    ProvidedCredentials,
+)
 from majordom_integration_sdk.testing import RecordingControllerOutput, build_test_platform
 from matter_server.client.exceptions import CannotConnect, InvalidState, NotConnected
 from matter_server.client.models.node import MatterNode
@@ -1552,3 +1558,16 @@ async def test_a_node_with_no_identity_at_all_is_refused(controller, monkeypatch
     assert len(calls) == 2
     with pytest.raises(MatterUnexpectedError):
         await ctrl._fill_draft(None, None, node)  # type: ignore[arg-type]
+
+
+async def test_a_discovery_and_its_device_tell_their_product(controller):
+    ctrl, _ = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    (discovery,) = ctrl.discoveries.values()
+    assert discovery.product == ProductIdentity(namespace="matter", vendor_id="65521", product_id="32768")
+
+    device = await _pair(ctrl, discovery, ProvidedCredentials(type=CredentialsType.code, value="20202021"))
+
+    assert device.product == ProductIdentity(
+        namespace="matter", vendor_id="65521", product_id="32768", model="TEST_PRODUCT", manufacturer="TEST_VENDOR"
+    )

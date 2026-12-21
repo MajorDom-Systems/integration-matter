@@ -18,6 +18,8 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
 from majordom_integration_sdk import (
     AbstractController,
     CommandRejectedError,
@@ -32,12 +34,14 @@ from majordom_integration_sdk import (
     Platform,
     WifiCredentials,
 )
+from majordom_integration_sdk.capabilities import BLEDiscoveryInfo
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import CredentialsOption, CredentialsType, Discovery, ProvidedCredentials
 from majordom_integration_sdk.testing import RecordingControllerOutput, build_test_platform
 from matter_server.client.exceptions import CannotConnect, InvalidState, NotConnected
 from matter_server.client.models.node import MatterNode
 from matter_server.common.errors import NodeNotExists, NodeNotReady, UnknownError
+from matter_server.common.models import CommissionableNodeData
 
 from majordom_matter import MatterController
 from majordom_matter.exceptions import MatterUnexpectedError
@@ -1552,3 +1556,177 @@ async def test_a_node_with_no_identity_at_all_is_refused(controller, monkeypatch
     assert len(calls) == 2
     with pytest.raises(MatterUnexpectedError):
         await ctrl._fill_draft(None, None, node)  # type: ignore[arg-type]
+
+
+# -------------------------------------------------------------------------
+# Commissionable devices: one discovery each, offered while advertised and not yet paired
+# -------------------------------------------------------------------------
+
+COMMISSIONABLE = "0000fff6-0000-1000-8000-00805f9b34fb"
+MANUAL_CODE = ProvidedCredentials(type=CredentialsType.code, value="3497-011-2332")
+
+
+def _heard_over_ble(
+    address: str, discriminator: int, vendor_id: int = 0xFFF1, product_id: int = 0x8000, name: str | None = None
+) -> BLEDiscoveryInfo:
+    payload = bytes(
+        [0, *discriminator.to_bytes(2, "little"), *vendor_id.to_bytes(2, "little"), *product_id.to_bytes(2, "little")]
+    )
+    advertisement = AdvertisementData(name, {}, {COMMISSIONABLE: payload + b"\x00"}, [], None, -60, ())
+    return BLEDiscoveryInfo(BLEDevice(address, name, None), advertisement)
+
+
+def _listing(monkeypatch, nodes: list[CommissionableNodeData]) -> list[CommissionableNodeData]:
+    """What matterjs-server lists as commissionable from now on."""
+
+    async def listed(self: FakeMatterClient) -> list[CommissionableNodeData]:
+        await self._answer()
+        return list(nodes)
+
+    monkeypatch.setattr(FakeMatterClient, "discover_commissionable_nodes", listed)
+    return nodes
+
+
+@pytest_asyncio.fixture
+async def discovering(controller):
+    """The controller, listing commissionable devices every 10 ms."""
+    ctrl, output = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    task = asyncio.create_task(ctrl._matter_discovery_loop(interval=0.01))
+    yield ctrl, output
+    task.cancel()
+
+
+async def test_a_paired_discovery_is_reported_gone(controller):
+    ctrl, output = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    (discovery,) = ctrl.discoveries.values()
+    await ctrl.pair_device(discovery, draft_for(discovery), MANUAL_CODE)
+    assert output.lost_discoveries == [discovery.id]
+
+
+async def test_an_unchanged_advertisement_is_reported_once(discovering):
+    ctrl, output = discovering
+    await asyncio.sleep(0.1)
+    assert len(output.received_discoveries) == 1 and output.updated_discoveries == []
+
+
+async def test_a_commissioned_device_matterjs_server_still_lists_is_not_offered_again(discovering, monkeypatch):
+    ctrl, output = discovering
+    (discovery,) = ctrl.discoveries.values()
+    _listing(monkeypatch, await ctrl._require_matter_client().discover_commissionable_nodes())  # a record outliving it
+    await _pair(ctrl, discovery, MANUAL_CODE)
+    await asyncio.sleep(0.1)
+    assert ctrl.discoveries == {}
+    assert [d.id for d in output.received_discoveries] == [discovery.id]
+
+
+async def test_a_listing_that_misses_a_device_now_and_then_keeps_its_discovery(discovering, monkeypatch):
+    ctrl, output = discovering
+    (discovery,) = ctrl.discoveries.values()
+    _listing(monkeypatch, [])
+    await asyncio.sleep(0.1)
+    assert list(ctrl.discoveries) == [discovery.id] and output.lost_discoveries == []
+
+
+async def test_a_device_no_longer_advertised_is_dropped(discovering, monkeypatch):
+    ctrl, output = discovering
+    monkeypatch.setattr(MatterController, "_ADVERTISEMENT_GONE_AFTER", 0.05)
+    (discovery,) = ctrl.discoveries.values()
+    _listing(monkeypatch, [])  # it left commissioning mode
+    await _wait(lambda: not ctrl.discoveries)
+    assert output.lost_discoveries == [discovery.id]
+
+
+async def test_a_device_heard_over_bluetooth_and_the_network_is_one_discovery(discovering, monkeypatch):
+    ctrl, output = discovering
+    monkeypatch.setattr(MatterController, "_ADVERTISEMENT_GONE_AFTER", 0.05)
+    await ctrl.ble_did_discover_device(cast(Any, None), _heard_over_ble("AA", 3840))
+    (discovery,) = ctrl.discoveries.values()
+    assert discovery.transport == "IP" and discovery.device_name == "TEST_PRODUCT"
+
+    _listing(monkeypatch, [])  # off the network: still heard over Bluetooth, under the same id
+    await _wait(lambda: ctrl.discoveries[discovery.id].transport == "BLE")
+    assert ctrl.discoveries[discovery.id].device_name == "TEST_PRODUCT"
+
+    await ctrl.ble_did_remove_device(cast(Any, None), _heard_over_ble("AA", 3840))
+    await _wait(lambda: not ctrl.discoveries)
+    assert output.lost_discoveries == [discovery.id]
+
+
+async def test_a_device_heard_over_bluetooth_too_is_commissioned_over_either(controller):
+    ctrl, _ = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    await ctrl.ble_did_discover_device(cast(Any, None), _heard_over_ble("AA", 3840))
+    (discovery,) = ctrl.discoveries.values()
+    with_code, _ = _spy_commissioning(ctrl)
+    await ctrl.pair_device(discovery, draft_for(discovery), MANUAL_CODE)
+    assert with_code.call_args.kwargs["network_only"] is False
+
+
+async def test_a_device_advertising_no_name_is_named_by_its_vendor_and_device_type(discovering, monkeypatch):
+    ctrl, _ = discovering
+    node = CommissionableNodeData(
+        instance_name="5E1F",
+        long_discriminator=5,
+        vendor_id=0xFFF1,
+        product_id=1,
+        device_type=0x0101,
+        addresses=["::5"],
+    )
+    _listing(monkeypatch, [node])
+    await ctrl.ble_did_discover_device(cast(Any, None), _heard_over_ble("BB", 7, vendor_id=0x1234))
+    await _wait(lambda: len(ctrl.discoveries) == 3)
+    named = {d.device_name: d.device_manufacturer for d in ctrl.discoveries.values()}
+    assert named == {"TEST_PRODUCT": "Test", "Test Dimmable Light": "Test", "Vendor 4660 Matter device": "Vendor 4660"}
+
+
+async def test_twins_are_told_apart_by_their_discriminator(controller):
+    ctrl, _ = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    await ctrl.ble_did_discover_device(cast(Any, None), _heard_over_ble("AA", 5))
+    await ctrl.ble_did_discover_device(cast(Any, None), _heard_over_ble("BB", 7))
+    names = sorted(d.device_name for d in ctrl.discoveries.values() if d.transport == "BLE")
+    assert names == ["Test Matter device (5)", "Test Matter device (7)"]
+
+
+# -------------------------------------------------------------------------
+# Transport: the network the node is on
+# -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("features", "transport"), [(1, "WIFI"), (2, "THREAD"), (4, "ETHERNET")])
+def test_the_transport_is_the_network_interface_of_the_node(features: int, transport: str):
+    assert MatterController._node_transport(load_on_off_light_node({"0/49/65532": features})) == transport
+
+
+def test_without_network_commissioning_the_transport_is_the_network_diagnostics_one():
+    data = load_on_off_light_node().node_data
+    attributes = {path: value for path, value in data.attributes.items() if "/49/" not in path} | {"0/53/0": 15}
+    assert MatterController._node_transport(MatterNode(replace(data, attributes=attributes))) == "THREAD"
+
+
+async def test_a_paired_device_is_reached_over_the_network_of_its_node(controller):
+    ctrl, _ = controller
+    await _wait(lambda: bool(ctrl.discoveries))
+    (discovery,) = ctrl.discoveries.values()
+    cast(FakeMatterClient, ctrl._matter_client).fire_attribute_update("0/49/65532", 2)  # a Thread bulb
+    draft = await ctrl.pair_device(discovery, draft_for(discovery), MANUAL_CODE)
+    assert discovery.transport == "IP" and draft.transport == "THREAD"
+
+
+async def test_a_fetch_corrects_the_transport_a_device_was_paired_with(controller):
+    ctrl, _ = controller
+    cast(FakeMatterClient, ctrl._matter_client).fire_attribute_update("0/49/65532", 2)
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+        assert device is not None
+        device.transport = "IP"  # paired by an older Matter
+        await repo.save(device)
+
+    await ctrl.fetch(device)  # the Hub keeps what it read, not the transport: Matter saves it
+
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        stored = await repo.get(physical_id=device_id)
+    assert stored is not None and stored.transport == "THREAD"

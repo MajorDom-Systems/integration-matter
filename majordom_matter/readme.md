@@ -24,6 +24,9 @@ hub discovers, commissions, and controls devices through it.
   kept for on-network discovery because it already parses the Matter TXT records into clean
   structured data (duplicating that on the raw Zeroconf service would add a second parser
   and, for BLE, a second scanner contending with the chip stack during commissioning).
+  A device heard over both is one discovery, keyed by its vendor, product and discriminator; it is
+  named by its advertised name, else its vendor's and device type's (with its discriminator where
+  two would share one), dropped once unheard for 30 s, and not offered again once commissioned.
 - **Pairing** validates the provided credentials type against the discovery's
   `expected_credentials_options`, then commissions through matter-server (`commission_with_code`
   for QR / BLE, `commission_on_network` for an on-network manual code).

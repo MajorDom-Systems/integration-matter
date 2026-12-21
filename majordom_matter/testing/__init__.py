@@ -76,6 +76,7 @@ class FakeMatterServer:
         self.commissioned = False
         self.up = True
         self.is_answering = True  # False: a call waits for its answer until the server goes away
+        self.vendor_names: dict[int, str] = {0xFFF1: "Test"}  # as the CSA's ledger names them
         self.gone = asyncio.Event()  # set when this run of the server goes away
 
     def lose(self):
@@ -174,13 +175,19 @@ class FakeMatterClient:
         return [
             CommissionableNodeData(
                 instance_name="FAKEONOFF0001",
+                long_discriminator=3840,
                 vendor_id=getattr(info, "vendorID", None),
                 product_id=getattr(info, "productID", None),
                 commissioning_mode=1,  # advertising for commissioning
+                device_type=0x0100,  # On/Off Light
                 device_name=getattr(info, "productName", None) or "Fake On/Off Light",
                 addresses=["fd00::1"],  # on-network → commissioned with network_only=True
             )
         ]
+
+    async def get_vendor_names(self, vendor_ids: list[int]) -> dict[int, str]:
+        await self._answer()
+        return {vendor_id: name for vendor_id, name in self.server.vendor_names.items() if vendor_id in vendor_ids}
 
     # --- commissioning ---
     async def commission_with_code(self, code: str, network_only: bool = False) -> MatterNodeData:

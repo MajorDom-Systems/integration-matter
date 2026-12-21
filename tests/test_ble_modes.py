@@ -55,8 +55,8 @@ async def test_through_the_router_it_lists_the_devices_waiting_over_bluetooth(fa
     await router.start()
     controller = await started(router)
 
-    # opcode 0, discriminator 0xF00, vendor 0xFFF1, product 0x8000
-    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 0, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
+    # opcode 0, discriminator 0xF01 (not the device listed on the network), vendor 0xFFF1, product 0x8000
+    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 1, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
     await asyncio.sleep(0.05)
     assert by_ble(controller) == ["bulb"]
     await controller.stop()
@@ -77,7 +77,7 @@ async def test_with_an_adapter_of_its_own_it_takes_a_pairing_code_for_matterjs_s
     output = cast(RecordingControllerOutput, controller.output)
 
     assert by_ble(controller) == [BY_CODE]
-    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 0, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
+    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 1, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
     await asyncio.sleep(0.05)
     assert by_ble(controller) == [BY_CODE]  # the router isn't used
 
@@ -269,7 +269,7 @@ async def test_a_router_coming_up_after_matter_is_taken_without_a_restart(tmp_pa
         while "ble" not in controller.peripherals.bound:
             await asyncio.sleep(0.01)
 
-    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 0, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
+    radio.advertise("AA", local_name="bulb", service_data={COMMISSIONABLE: bytes([0, 1, 0x0F, 0xF1, 0xFF, 0, 0x80, 0])})
     await asyncio.sleep(0.05)
     assert by_ble(controller) == ["bulb"]
     statuses = cast(RecordingRuntimeOutput, runtime.output).statuses

@@ -37,6 +37,7 @@ from .matter_spec import (
     SYSTEM_CLUSTERS,
     SYSTEM_COMMANDS,
     TEXT_BYTES_FIELDS,
+    WRITE_COMMANDS,
     AttributeKey,
     classify_attribute,
 )
@@ -459,6 +460,7 @@ class MatterMapper:
 
         # Only process attributes actually present on this device
         supported_attribute_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFFB) or []
+        accepted_command_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFF9) or []
 
         for name, attribute in inspect.getmembers(cluster.Attributes, inspect.isclass):
             if not issubclass(attribute, ClusterAttributeDescriptor):
@@ -502,6 +504,8 @@ class MatterMapper:
             )
             visibility = spec.visibility
             role = spec.role if spec.role is not None else (ParameterRole.control if writable else ParameterRole.sensor)
+            if (write := WRITE_COMMANDS.get(key)) is not None and not write.is_accepted(accepted_command_ids):
+                role = ParameterRole.sensor
             if source.startswith("fallback"):
                 logging.warning(
                     f"Uncurated attribute cluster {cluster_id:#x} attr {attribute_id:#x} ({name}) -> "

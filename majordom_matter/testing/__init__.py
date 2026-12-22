@@ -94,8 +94,8 @@ class FakeMatterClient:
     Constructed with the same `(url, session)` signature the controller uses. The node is not
     "on the fabric" until commissioned; before that it is advertised via
     `discover_commissionable_nodes()`, so the full discover → pair → map flow runs. Outgoing
-    commands/attribute writes are recorded (`sent_commands`, `written_attributes`,
-    `removed_nodes`) and `fire_attribute_update()` lets a test simulate a device-side change.
+    commands/attribute writes/reads are recorded (`sent_commands`, `written_attributes`,
+    `read_attributes`, `removed_nodes`) and `fire_attribute_update()` lets a test simulate a device-side change.
     """
 
     def __init__(
@@ -113,6 +113,7 @@ class FakeMatterClient:
         self._subscriptions: list[_Subscription] = []
         self.sent_commands: list[tuple[int, int, Any]] = []
         self.written_attributes: list[tuple[int, str, Any]] = []
+        self.read_attributes: list[tuple[int, str]] = []
         self.removed_nodes: list[int] = []
         self.networks: dict[str, Any] = {}  # credentials handed over for commissioning
         self._server_gone = self.server.gone
@@ -206,6 +207,12 @@ class FakeMatterClient:
         self._node.update_attribute(attribute_path, value)
         self._emit(EventType.ATTRIBUTE_UPDATED, node_id, attribute_path, value)
         return value
+
+    async def read_attribute(self, node_id: int, attribute_path: str) -> dict[str, Any]:
+        await self._answer()
+        self.read_attributes.append((node_id, attribute_path))
+        endpoint_id, cluster_id, attribute_id = (int(part) for part in attribute_path.split("/"))
+        return {attribute_path: self._node.get_attribute_value(endpoint_id, cluster_id, attribute_id)}
 
     # --- subscriptions ---
     def subscribe_events(self, callback, event_filter=None, node_filter=None, attr_path_filter=None):

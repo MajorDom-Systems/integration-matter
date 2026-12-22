@@ -69,6 +69,15 @@ SYSTEM_CLUSTERS: set[int] = {
 SYSTEM_COMMANDS: set[tuple[int, int]] = {
     (0x101, 0x28),  # DoorLock.SetAliroReaderConfig (Aliro crypto material, like the Aliro* attributes)
     (0x101, 0x29),  # DoorLock.ClearAliroReaderConfig
+    # Sent through their cluster's control attribute (see WRITE_COMMANDS), which a device has whenever it has them
+    (0x006, 0x0),
+    (0x006, 0x1),
+    (0x006, 0x2),  # OnOff Off / On / Toggle
+    (0x008, 0x0),
+    (0x008, 0x4),  # LevelControl MoveToLevel / MoveToLevelWithOnOff
+    (0x300, 0x0),
+    (0x300, 0x3),
+    (0x300, 0xA),  # ColorControl MoveToHue / MoveToSaturation / MoveToColorTemperature
 }
 
 SYSTEM_ATTRIBUTES: set[int] = {
@@ -292,6 +301,8 @@ class ScaledField(NamedTuple):
 COMMAND_FIELD_SCALE: dict[tuple[int, int, str], ScaledField] = {
     (0x56, 0x0, "targetTemperature"): ScaledField(ParameterUnit.celsius, 0.01),  # TemperatureControl.SetTemperature
     (0x201, 0x0, "amount"): ScaledField(ParameterUnit.celsius, 0.1),  # Thermostat.SetpointRaiseLower
+    # WindowCovering.GoToLiftPercentage, in percent like CurrentPositionLiftPercentage (see WRITE_COMMANDS)
+    (0x102, 0x5, "liftPercent100thsValue"): ScaledField(ParameterUnit.percentage, 0.01),
 }
 
 # `bytes` command fields the user types as text: a UTF-8 `string` instead of base64 `data`.
@@ -375,16 +386,8 @@ SENSITIVE_ATTRIBUTE_NAME_PREFIXES: tuple[str, ...] = ("Aliro",)
 # Commands that are everyday one-tap actions (-> user). Every other command on a non-system
 # cluster defaults to `setting` — advanced management (schedules, credentials, logs, calibration).
 EVERYDAY_COMMANDS: set[tuple[int, int]] = {
-    (0x006, 0x0),
-    (0x006, 0x1),
-    (0x006, 0x2),  # OnOff Off / On / Toggle
-    (0x008, 0x0),
-    (0x008, 0x4),  # LevelControl MoveToLevel / MoveToLevelWithOnOff
-    (0x300, 0x0),
-    (0x300, 0x3),
     (0x300, 0x6),
-    (0x300, 0x7),
-    (0x300, 0xA),  # ColorControl hue/sat/hue+sat/color/temp
+    (0x300, 0x7),  # ColorControl hue+sat / color
     (0x102, 0x0),
     (0x102, 0x1),
     (0x102, 0x2),
@@ -411,22 +414,62 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
 }
 
 
-# Read-only state attributes a main-parameter tap sets through a command: the attribute's
-# `default_value` is a two-value cycle, the Hub sends the next value, and the controller sends the
-# command for it. They are `control` (the Hub forwards commands for control parameters only).
-# A state outside the cycle taps to the cycle's first (lowest) value — the safer direction.
-STATE_TOGGLE_COMMANDS: dict[AttributeKey, dict[int, int]] = {
-    AttributeKey(0x101, 0x0): {1: 0x00, 2: 0x01},  # DoorLock.LockState Locked→LockDoor, Unlocked→UnlockDoor
-    AttributeKey(0x081, 0x4): {0: 0x01, 1: 0x00},  # Valve.CurrentState Closed→Close, Open→Open
-    AttributeKey(0x102, 0x8): {0: 0x00, 100: 0x01},  # WindowCovering.LiftPercentage 0→UpOrOpen, 100→DownOrClose
-    AttributeKey(0x506, 0x0): {0: 0x00, 1: 0x01},  # MediaPlayback.CurrentState Playing→Play, Paused→Pause
-    AttributeKey(0x061, 0x4): {1: 0x03, 2: 0x00},  # RvcOperationalState Running→Resume, Paused→Pause
-    AttributeKey(0x060, 0x4): {1: 0x03, 2: 0x00},  # OperationalState Running→Resume, Paused→Pause
+class WriteCommand(NamedTuple):
+    """How a value set on a read-only state attribute reaches the device: a value in `by_value` sends that
+    argument-less command; any other value sends `command_id` with the value as its `field`, plus `arguments`
+    (scaled per COMMAND_FIELD_SCALE). `toggle` stands in for a `by_value` command the device doesn't accept."""
+
+    by_value: dict[Any, int] = {}
+    command_id: int | None = None
+    field: str = ""
+    arguments: dict[str, Any] = {}
+    toggle: int | None = None
+
+    def is_accepted(self, accepted_command_ids: list[int]) -> bool:
+        """Whether the device takes any of these commands; an empty list means it didn't report them."""
+        commands = {*self.by_value.values(), self.command_id, self.toggle}
+        return not accepted_command_ids or not commands.isdisjoint(accepted_command_ids)
+
+    def taps(self, accepted_command_ids: list[int]) -> bool:
+        """Whether every main-parameter tap (a `by_value` value) goes through on the device."""
+        return (
+            not accepted_command_ids
+            or set(self.by_value.values()) <= set(accepted_command_ids)
+            or self.toggle in accepted_command_ids
+        )
+
+
+_INSTANTLY = {"transitionTime": 0, "optionsMask": 0, "optionsOverride": 0}
+
+# Read-only state attributes set through their cluster's commands, so that one `control` parameter both shows the
+# state and changes it (the Hub forwards commands for control parameters only); a device that accepts none of the
+# commands keeps the attribute a reading. As a main parameter, the attribute's `default_value` is a two-value cycle
+# (a bool cycles by itself): the Hub sends the next value, and the controller sends the command for it. A state
+# outside the cycle taps to the cycle's first (lowest) value — the safer direction.
+WRITE_COMMANDS: dict[AttributeKey, WriteCommand] = {
+    AttributeKey(0x006, 0x0): WriteCommand({False: 0x00, True: 0x01}, toggle=0x02),  # OnOff.OnOff Off / On
+    # LevelControl.CurrentLevel: WithOnOff, as a brightness set on a lamp that is off turns it on (MoveToLevel is
+    # ignored while it's off)
+    AttributeKey(0x008, 0x0): WriteCommand(command_id=0x04, field="level", arguments=_INSTANTLY),
+    AttributeKey(0x300, 0x0): WriteCommand(  # ColorControl.CurrentHue, MoveToHue the shortest way
+        command_id=0x00, field="hue", arguments={"direction": 0, **_INSTANTLY}
+    ),
+    AttributeKey(0x300, 0x1): WriteCommand(command_id=0x03, field="saturation", arguments=_INSTANTLY),
+    AttributeKey(0x300, 0x7): WriteCommand(command_id=0x0A, field="colorTemperatureMireds", arguments=_INSTANTLY),
+    # DoorLock.LockState Locked→LockDoor, Unlocked→UnlockDoor (a PIN goes with the LockDoor/UnlockDoor commands)
+    AttributeKey(0x101, 0x0): WriteCommand({1: 0x00, 2: 0x01}),
+    AttributeKey(0x081, 0x4): WriteCommand({0: 0x01, 1: 0x00}),  # Valve.CurrentState Closed→Close, Open→Open
+    AttributeKey(0x102, 0x8): WriteCommand(  # WindowCovering.LiftPercentage 0→UpOrOpen, 100→DownOrClose, else GoTo
+        {0: 0x00, 100: 0x01}, command_id=0x05, field="liftPercent100thsValue"
+    ),
+    AttributeKey(0x506, 0x0): WriteCommand({0: 0x00, 1: 0x01}),  # MediaPlayback.CurrentState Playing→Play, Paused→Pause
+    AttributeKey(0x061, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # RvcOperationalState Running→Resume, Paused→Pause
+    AttributeKey(0x060, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # OperationalState Running→Resume, Paused→Pause
 }
 # ClosureControl.MainState: a struct position can't cycle, so it's a one-value button and the
-# controller picks Stop / MoveTo from the current state (see MatterController._state_toggle_command).
+# controller picks Stop / MoveTo from the current state (see MatterController._write_command).
 CLOSURE_MAIN_STATE = AttributeKey(0x104, 0x1)
-STATE_TOGGLE_ATTRIBUTES: set[AttributeKey] = {*STATE_TOGGLE_COMMANDS, CLOSURE_MAIN_STATE}
+COMMAND_WRITTEN_ATTRIBUTES: set[AttributeKey] = {*WRITE_COMMANDS, CLOSURE_MAIN_STATE}
 
 
 # Arguments to send along with a main-parameter command/attribute when the parameter itself
@@ -450,7 +493,7 @@ class MainParameterSpec(NamedTuple):
 
 
 MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
-    0x00000006: MainParameterSpec(0x00000002, None),  # OnOff.Toggle
+    0x00000006: MainParameterSpec(0x00000000, None, is_attribute=True),  # OnOff.OnOff, a bool: a tap flips it
     # Thermostat intentionally has NO one-tap: "raise or lower?" isn't a sensible tile action —
     # tapping a thermostat should open its screen, not nudge a setpoint blind.
     0x00000202: MainParameterSpec(0x00000000, {0x00, 0x04}, is_attribute=True),  # FanControl.FanMode Off↔On
@@ -491,7 +534,7 @@ MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
         fallback=MainParameterSpec(0x00000000, None),
     ),  # WindowCovering.CurrentPositionLiftPercentage open↔closed
     # ClosureControl.MainState, a one-value button (Moving): MoveTo FullyClosed unless closed,
-    # else FullyOpen; Stop while moving (see STATE_TOGGLE_ATTRIBUTES)
+    # else FullyOpen; Stop while moving (see COMMAND_WRITTEN_ATTRIBUTES)
     0x00000104: MainParameterSpec(0x00000001, 1, is_attribute=True),
     # Unverified: one-way (EnableCharging needs current limits) and stops a car charge; to verify on real devices.
     # 0x00000099: MainParameterSpec(0x00000001, None),  # EnergyEvse.Disable
@@ -521,7 +564,7 @@ def _our_attribute_ux() -> dict[AttributeKey, UxSpec]:
     out: dict[AttributeKey, UxSpec] = {}
     for key in USER_READINGS:
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.sensor)
-    for key in EVERYDAY_CONTROL_ATTRIBUTES | STATE_TOGGLE_ATTRIBUTES:
+    for key in EVERYDAY_CONTROL_ATTRIBUTES | COMMAND_WRITTEN_ATTRIBUTES:
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.control)
     return out
 

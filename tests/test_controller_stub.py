@@ -285,6 +285,9 @@ async def test_struct_command_main_parameter_taps_its_default_arguments(controll
         "majordom_matter.controller.MAIN_PARAMETER_BY_CLUSTER",
         {LevelControl.id: MainParameterSpec(0x00, {"level": 9})},
     )
+    # MoveToLevel is hidden behind CurrentLevel: shown here as a struct command a user taps
+    monkeypatch.setattr("majordom_matter.mapper.SYSTEM_COMMANDS", set())
+    monkeypatch.setattr("majordom_matter.mapper.EVERYDAY_COMMANDS", {(LevelControl.id, 0x00)})
     ctrl, _output = controller
     device_id = await _commission(ctrl)
     device, state, param = await _move_to_level_parameter(ctrl, device_id)
@@ -446,14 +449,14 @@ async def test_hidden_main_candidate_does_not_block_a_visible_one(controller, mo
         "majordom_matter.controller.MAIN_PARAMETER_BY_CLUSTER",
         {
             LevelControl.id: MainParameterSpec(LevelControl.Commands.Step.command_id, None),  # a `setting`
-            OnOff.id: MainParameterSpec(OnOff.Commands.Toggle.command_id, None),
+            OnOff.id: MainParameterSpec(OnOff.Attributes.OnOff.attribute_id, None, is_attribute=True),
         },
     )
     ctrl, _output = controller
     device_id = await _commission(ctrl)
     async with ctrl.platform.device_repository(ctrl) as repo:
         state = await repo.state(physical_id=device_id, as_=MatterDeviceState)
-    assert state.main_parameter == ctrl._mapper.command_parameter_uuid(device_id, 13, OnOff.id, 0x02)
+    assert state.main_parameter == ctrl._mapper.attribute_parameter_uuid(device_id, 13, OnOff.id, 0x00)
     assert state.can_set_main_parameter(state.main_parameter)
 
 

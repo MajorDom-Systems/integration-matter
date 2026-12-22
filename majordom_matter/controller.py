@@ -1130,12 +1130,18 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 spec: MainParameterSpec | None = cluster_spec
                 while spec is not None:
                     spec_id = spec.command_or_attribute_id
+                    default_params = spec.default_params
                     if spec.is_attribute:
                         # A state toggle also needs every command it taps through.
                         write = WRITE_COMMANDS.get(AttributeKey(cluster_id, spec_id))
                         supported = (not supported_attribute_ids or spec_id in supported_attribute_ids) and (
                             write is None or write.taps(accepted_command_ids)
                         )
+                        if spec.mode_tags:
+                            default_params = self._mapper.tagged_modes(
+                                endpoint, AttributeKey(cluster_id, spec_id), spec.mode_tags
+                            )
+                            supported = supported and default_params is not None
                         parameter_id = self._mapper.attribute_parameter_uuid(
                             physical_id, endpoint_id, cluster_id, spec_id
                         )
@@ -1145,6 +1151,6 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                             physical_id, endpoint_id, cluster_id, spec_id
                         )
                     if supported and parameter_id in candidates:
-                        return candidates[parameter_id], spec.default_params
+                        return candidates[parameter_id], default_params
                     spec = spec.fallback
         return None, None

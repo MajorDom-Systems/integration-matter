@@ -20,7 +20,9 @@ from chip.clusters.Objects import (
     MediaPlayback,
     OnOff,
     OperationalState,
+    RvcCleanMode,
     RvcOperationalState,
+    RvcRunMode,
     ValveConfigurationAndControl,
     WindowCovering,
 )
@@ -49,20 +51,28 @@ ENDPOINT = 13
 SERVER = Peripherals({"matter": Endpoint("matter", "matter-server", "ws://matter-server")})
 
 
-def _node_with(cluster_id: int, attributes: dict[int, Any], accepted_commands: list[int]) -> MatterNode:
-    """The canned node with its OnOff cluster replaced by `cluster_id` carrying `attributes`."""
+def _node_with(
+    cluster_id: int,
+    attributes: dict[int, Any],
+    accepted_commands: list[int],
+    also: dict[int, tuple[dict[int, Any], list[int]]] | None = None,
+) -> MatterNode:
+    """The canned node with its OnOff cluster replaced by `cluster_id` carrying `attributes`, and the clusters in
+    `also` (their attributes, accepted commands) beside it."""
     data = json.loads(_FIXTURE.read_text())
     paths = data["attributes"]
     for path in [p for p in paths if p.startswith(f"{ENDPOINT}/6/")]:
         del paths[path]
-    prefix = f"{ENDPOINT}/{cluster_id}"
-    paths |= {f"{prefix}/{attribute_id}": value for attribute_id, value in attributes.items()}
-    paths |= {
-        f"{prefix}/65529": accepted_commands,
-        f"{prefix}/65531": [*attributes, 65529, 65531, 65532, 65533],
-        f"{prefix}/65532": 0,
-        f"{prefix}/65533": 1,
-    }
+    clusters = {cluster_id: (attributes, accepted_commands), **(also or {})}
+    for each_id, (each_attributes, each_accepted) in clusters.items():
+        prefix = f"{ENDPOINT}/{each_id}"
+        paths |= {f"{prefix}/{attribute_id}": value for attribute_id, value in each_attributes.items()}
+        paths |= {
+            f"{prefix}/65529": each_accepted,
+            f"{prefix}/65531": [*each_attributes, 65529, 65531, 65532, 65533],
+            f"{prefix}/65532": 0,
+            f"{prefix}/65533": 1,
+        }
     return MatterNode(dataclass_from_dict(MatterNodeData, data))
 
 
@@ -550,3 +560,76 @@ async def test_a_reported_command_is_not_read_back(monkeypatch):
     fake, events, main = await _events_after_tap(monkeypatch, report=True)
     assert fake.read_attributes == []
     assert events == [(main.id, True)]
+
+
+def _mode(label: str, mode: int, *tags: int) -> dict[str, Any]:
+    """A ModeOptionStruct as matterjs-server sends it: keyed by field id."""
+    return {"0": label, "1": mode, "2": [{"1": tag} for tag in tags]}
+
+
+_IDLE, _CLEANING, _MAPPING = 0x4000, 0x4001, 0x4002
+_RUN_MODES = [_mode("Mapping", 0, _MAPPING), _mode("Idle", 1, _IDLE), _mode("Cleaning", 2, _CLEANING)]
+_RUN_MODE = RvcRunMode.Attributes.CurrentMode.attribute_id
+_SUPPORTED = RvcRunMode.Attributes.SupportedModes.attribute_id
+_PAUSE_RESUME = ({RvcOperationalState.Attributes.OperationalState.attribute_id: 66}, [0x00, 0x03, 0x80])
+
+
+async def test_vacuum_run_mode_is_the_main_parameter_and_starts_a_clean_from_idle(monkeypatch):
+    node = _node_with(
+        RvcRunMode.id, {_SUPPORTED: _RUN_MODES, _RUN_MODE: 1}, [0x00], also={RvcOperationalState.id: _PAUSE_RESUME}
+    )
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        main = _main(state)
+        assert main.id == _attribute(state, RvcRunMode.id, _RUN_MODE).id
+        assert (main.data_type, main.role, main.visibility) == (
+            ParameterDataType.enum,
+            ParameterRole.control,
+            ParameterVisibility.user,
+        )
+        assert main.valid_values == {0: "Mapping", 1: "Idle", 2: "Cleaning"}
+        # Idle↔Cleaning, the first mode tagged with each: from idle (docked) a tap starts a clean, and stops it
+        assert main.default_value == {1, 2} and state.can_set_main_parameter(main.id)
+        assert await _tap(controller, fake, device, main) == RvcRunMode.Commands.ChangeToMode(newMode=uint(2))
+        main.value = 2
+        assert await _tap(controller, fake, device, main) == RvcRunMode.Commands.ChangeToMode(newMode=uint(1))
+        await _write(controller, device, main, 0)
+        assert fake.sent_commands[-1][2] == RvcRunMode.Commands.ChangeToMode(newMode=uint(0))
+        [change_to_mode] = _commands(state, RvcRunMode.id, 0x00)
+        assert change_to_mode.visibility is ParameterVisibility.system  # set through CurrentMode
+        [go_home] = _commands(state, RvcOperationalState.id, 0x80)
+        assert go_home.visibility is ParameterVisibility.user
+    finally:
+        await controller.stop()
+
+
+async def test_vacuum_without_tagged_run_modes_pauses_and_resumes(monkeypatch):
+    modes = [_mode("Idle", 0), _mode("Cleaning", 1)]  # untagged: which one cleans is unknown
+    node = _node_with(
+        RvcRunMode.id, {_SUPPORTED: modes, _RUN_MODE: 0}, [0x00], also={RvcOperationalState.id: _PAUSE_RESUME}
+    )
+    controller, _fake, _device, state = await _pair(monkeypatch, node)
+    try:
+        main = _main(state)
+        assert main.id == _attribute(state, RvcOperationalState.id, 0x04).id
+        assert _attribute(state, RvcRunMode.id, _RUN_MODE).valid_values == {0: "Idle", 1: "Cleaning"}
+    finally:
+        await controller.stop()
+
+
+async def test_vacuum_clean_mode_is_a_control_with_the_devices_modes(monkeypatch):
+    clean_modes = [_mode("Vacuum", 3, 0x4001), _mode("Mop", 7, 0x4002), _mode("Deep", 9, 0x4000, 0x0007)]
+    attributes = {RvcCleanMode.Attributes.SupportedModes.attribute_id: clean_modes, 0x01: 3}
+    controller, fake, device, state = await _pair(monkeypatch, _node_with(RvcCleanMode.id, attributes, [0x00]))
+    try:
+        clean_mode = _attribute(state, RvcCleanMode.id, RvcCleanMode.Attributes.CurrentMode.attribute_id)
+        assert (clean_mode.data_type, clean_mode.role, clean_mode.visibility, clean_mode.valid_values) == (
+            ParameterDataType.enum,
+            ParameterRole.control,
+            ParameterVisibility.user,
+            {3: "Vacuum", 7: "Mop", 9: "Deep"},
+        )
+        await _write(controller, device, clean_mode, 7)
+        assert fake.sent_commands[-1][2] == RvcCleanMode.Commands.ChangeToMode(newMode=uint(7))
+    finally:
+        await controller.stop()

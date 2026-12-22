@@ -78,6 +78,8 @@ SYSTEM_COMMANDS: set[tuple[int, int]] = {
     (0x300, 0x0),
     (0x300, 0x3),
     (0x300, 0xA),  # ColorControl MoveToHue / MoveToSaturation / MoveToColorTemperature
+    (0x054, 0x0),  # RvcRunMode ChangeToMode
+    (0x055, 0x0),  # RvcCleanMode ChangeToMode
 }
 
 SYSTEM_ATTRIBUTES: set[int] = {
@@ -401,7 +403,8 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
     (0x060, 0x2),
     (0x060, 0x3),  # OperationalState Pause/Stop/Start/Resume
     (0x061, 0x0),
-    (0x061, 0x3),  # RvcOperationalState Pause / Resume
+    (0x061, 0x3),
+    (0x061, 0x80),  # RvcOperationalState Pause / Resume / GoHome
     (0x050, 0x0),  # ModeSelect ChangeToMode
     (0x506, 0x0),
     (0x506, 0x1),
@@ -465,11 +468,20 @@ WRITE_COMMANDS: dict[AttributeKey, WriteCommand] = {
     AttributeKey(0x506, 0x0): WriteCommand({0: 0x00, 1: 0x01}),  # MediaPlayback.CurrentState Playing→Play, Paused→Pause
     AttributeKey(0x061, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # RvcOperationalState Running→Resume, Paused→Pause
     AttributeKey(0x060, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # OperationalState Running→Resume, Paused→Pause
+    AttributeKey(0x054, 0x1): WriteCommand(command_id=0x00, field="newMode"),  # RvcRunMode.CurrentMode ChangeToMode
+    AttributeKey(0x055, 0x1): WriteCommand(command_id=0x00, field="newMode"),  # RvcCleanMode.CurrentMode ChangeToMode
 }
 # ClosureControl.MainState: a struct position can't cycle, so it's a one-value button and the
 # controller picks Stop / MoveTo from the current state (see MatterController._write_command).
 CLOSURE_MAIN_STATE = AttributeKey(0x104, 0x1)
 COMMAND_WRITTEN_ATTRIBUTES: set[AttributeKey] = {*WRITE_COMMANDS, CLOSURE_MAIN_STATE}
+
+# Mode attributes whose modes the device defines: the attribute -> its SupportedModes list (ModeOptionStructs: label,
+# mode, modeTags), which gives the parameter its valid_values (mode -> label).
+SUPPORTED_MODES: dict[AttributeKey, int] = {
+    AttributeKey(0x054, 0x1): 0x0,  # RvcRunMode.CurrentMode <- SupportedModes
+    AttributeKey(0x055, 0x1): 0x0,  # RvcCleanMode.CurrentMode <- SupportedModes
+}
 
 
 # Arguments to send along with a main-parameter command/attribute when the parameter itself
@@ -484,12 +496,15 @@ class MainParameterSpec(NamedTuple):
     `is_attribute`, attribute) makes a sensible main_parameter for that cluster, and what
     default_params to send with it if the parameter has no obvious "activate" value. Iteration
     order is priority order — the first cluster below that's present on the device wins.
-    `fallback` is tried when the device lacks this one (an optional attribute or command)."""
+    `fallback` is tried when the device lacks this one (an optional attribute or command).
+    `mode_tags` make a mode attribute's cycle out of the first of its SUPPORTED_MODES carrying each
+    tag; a device without one of them lacks this main parameter."""
 
     command_or_attribute_id: int
     default_params: DefaultParams
     is_attribute: bool = False
     fallback: "MainParameterSpec | None" = None
+    mode_tags: tuple[int, ...] = ()
 
 
 MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
@@ -503,6 +518,9 @@ MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
         # TemperatureControl.SetTemperature (targetTemperature/targetTemperatureLevel are
         # feature-gated & mutually exclusive; targetTemperature covers the common "TN" case)
     ),
+    # RvcRunMode.CurrentMode Idle↔Cleaning: a tap starts a clean from idle (or the dock) and stops a running or
+    # paused one; ahead of RvcOperationalState Running↔Paused, which can't start a clean
+    0x00000054: MainParameterSpec(0x00000001, None, is_attribute=True, mode_tags=(0x4000, 0x4001)),
     # OperationalState pauses/resumes a running cycle and never Starts one from idle (an oven or a
     # microwave must not start in one tap); without Pause/Resume there's no main parameter.
     0x00000060: MainParameterSpec(0x00000004, {1, 2}, is_attribute=True),  # OperationalState Running↔Paused

@@ -42,9 +42,9 @@ from .exceptions import MatterUnexpectedError
 from .mapper import MatterMapper
 from .matter_spec import (
     CLOSURE_MAIN_STATE,
+    COMMAND_WRITTEN_ATTRIBUTES,
     MAIN_PARAMETER_BY_CLUSTER,
-    STATE_TOGGLE_ATTRIBUTES,
-    STATE_TOGGLE_COMMANDS,
+    WRITE_COMMANDS,
     AttributeKey,
     DefaultParams,
     MainParameterSpec,
@@ -121,6 +121,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     # what send_command hands on as the device or matterjs-server not answering
     _DEVICE_UNREACHABLE_ERRORS = (NodeNotReady, NodeNotResolving, SDKStackError)
     _SERVER_UNAVAILABLE_ERRORS = (TransportError, NotConnected, InvalidState, ClientError)
+    # a command-written attribute not reported this long after its command is read back: see _send_write_command
+    _REPORT_WINDOW = 3.0
 
     def __init__(self, platform: Platform, *, settings: NoSettings | None = None):
         super().__init__(platform, settings=settings)
@@ -162,6 +164,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._unsaved_pairings: dict[int, asyncio.Task[None]] = {}  # by node id: waiting for the Hub's fetch
         self._commissioned_at: dict[int, float] = {}  # by node id: loop time, see _NEW_NODE_SETTLE
         self._subscribed: dict[UUID, MatterClient] = {}  # the client each device's callbacks are on
+        self._awaiting_reports: dict[UUID, asyncio.Event] = {}  # by parameter id: see _send_write_command
         self._matter_client_session = ClientSession()
         listener = await self._connect()
         self._background_tasks.append(listener)  # stop() ends it also after a start that fails below
@@ -629,15 +632,12 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                     await self._execute_cluster_command(device, node, endpoint_id, cluster, parameter, command)
                 elif parameter.integration_data.type is MatterParameterTypeEnum.attribute:
                     attribute_id = parameter.integration_data.attribute_id
-                    if attribute_id is not None and AttributeKey(cluster_id, attribute_id) in STATE_TOGGLE_ATTRIBUTES:
-                        cluster_command = self._state_toggle_command(
-                            node, endpoint_id, cluster, attribute_id, command.value
-                        )
-                        await self._require_matter_client().send_device_command(
-                            node.node_id,
-                            endpoint_id,
-                            cluster_command,
-                            timed_request_timeout_ms=1000 if cluster_command.must_use_timed_invoke else None,
+                    if (
+                        attribute_id is not None
+                        and AttributeKey(cluster_id, attribute_id) in COMMAND_WRITTEN_ATTRIBUTES
+                    ):
+                        await self._send_write_command(
+                            device, node, endpoint_id, cluster, attribute_id, parameter, command
                         )
                     else:
                         await self._write_cluster_attribute(node, endpoint_id, cluster_id, parameter, command)
@@ -859,16 +859,21 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
     def _make_callback(self, physical_id: UUID, parameter_id: UUID, cluster_id: int, attribute_id: int):
         def callback(event_type, new_value):
-            event = DeviceParameterChange(
-                physical_id=physical_id,
-                parameter_id=parameter_id,
-                value=self._mapper.attribute_value(
-                    cluster_id, attribute_id, self._mapper.parse_raw_attribute(cluster_id, attribute_id, new_value)
-                ),
-            )
+            if (reported := self._awaiting_reports.get(parameter_id)) is not None:
+                reported.set()
+            event = self._parameter_change(physical_id, parameter_id, cluster_id, attribute_id, new_value)
             self._spawn(self.output.controller_did_receive_events(self, [event]))
 
         return callback
+
+    def _parameter_change(
+        self, physical_id: UUID, parameter_id: UUID, cluster_id: int, attribute_id: int, raw: Any
+    ) -> DeviceParameterChange:
+        """An attribute value matterjs-server sent (a report, a read) as the Hub stores it."""
+        value = self._mapper.attribute_value(
+            cluster_id, attribute_id, self._mapper.parse_raw_attribute(cluster_id, attribute_id, raw)
+        )
+        return DeviceParameterChange(physical_id=physical_id, parameter_id=parameter_id, value=value)
 
     def _make_availability_callback(self, physical_id: UUID):
         def callback(event_type, updated_node: MatterNode):
@@ -972,9 +977,68 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
         raise InvalidCommandError(f"Command {command_id} not found on cluster {cluster.id}")
 
-    @staticmethod
-    def _state_toggle_command(node: MatterNode, endpoint_id: int, cluster, attribute_id: int, value) -> ClusterCommand:
-        """The command that sets a read-only state attribute to `value` (see STATE_TOGGLE_ATTRIBUTES)."""
+    async def _send_write_command(
+        self,
+        device: MatterDevice,
+        node: MatterNode,
+        endpoint_id: int,
+        cluster,
+        attribute_id: int,
+        parameter: MatterParameter,
+        command: DeviceCommand,
+    ):
+        """Sends the command that sets a read-only state attribute. The Hub shows the value at once; a subscription
+        reports changes only, so a command the device ignored leaves it silent: then the attribute is read back,
+        which puts the device's real value in place of the one shown."""
+        cluster_command = self._write_command(node, endpoint_id, cluster, attribute_id, command.value)
+        if cluster_command is None:
+            return
+        # before the command: its report may come before its answer
+        reported = self._awaiting_reports[parameter.id] = asyncio.Event()
+        await self._require_matter_client().send_device_command(
+            node.node_id,
+            endpoint_id,
+            cluster_command,
+            timed_request_timeout_ms=1000 if cluster_command.must_use_timed_invoke else None,
+        )
+        self._spawn(
+            self._read_back_unreported(
+                device.physical_id, node.node_id, parameter.id, endpoint_id, cluster.id, attribute_id, reported
+            )
+        )
+
+    async def _read_back_unreported(
+        self,
+        physical_id: UUID,
+        node_id: int,
+        parameter_id: UUID,
+        endpoint_id: int,
+        cluster_id: int,
+        attribute_id: int,
+        reported: asyncio.Event,
+    ):
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(self._REPORT_WINDOW):
+                await reported.wait()
+        if self._awaiting_reports.get(parameter_id) is reported:
+            del self._awaiting_reports[parameter_id]
+        if reported.is_set():
+            return
+        attribute_path = f"{endpoint_id}/{cluster_id}/{attribute_id}"
+        try:
+            with _server_call("the read-back"):
+                values = await self._require_matter_client().read_attribute(node_id, attribute_path)
+            event = self._parameter_change(physical_id, parameter_id, cluster_id, attribute_id, values[attribute_path])
+        except Exception as e:  # the shown value stays until the device reports one
+            logging.info(f"[{self.name}] node {node_id}: {attribute_path} couldn't be read back: {e!r}")
+            return
+        await self.output.controller_did_receive_events(self, [event])
+
+    def _write_command(
+        self, node: MatterNode, endpoint_id: int, cluster, attribute_id: int, value
+    ) -> ClusterCommand | None:
+        """The command that sets a read-only state attribute to `value` (see COMMAND_WRITTEN_ATTRIBUTES); None when
+        a toggle finds it set already."""
         current = node.get_attribute_value(endpoint_id, cluster.id, attribute_id)
         key = AttributeKey(cluster.id, attribute_id)
         if key == CLOSURE_MAIN_STATE:
@@ -1000,14 +1064,30 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             raise InvalidCommandError(
                 "OperationalState only pauses or resumes a running cycle; it never starts one from idle"
             )
-        command_id = STATE_TOGGLE_COMMANDS[key].get(value)
-        if command_id is None:
+        write = WRITE_COMMANDS[key]
+        if (command_id := write.by_value.get(value)) is not None:
+            accepted_command_ids: list[int] = node.get_attribute_value(endpoint_id, cluster.id, 0xFFF9) or []
+            if accepted_command_ids and command_id not in accepted_command_ids and write.toggle in accepted_command_ids:
+                if value == current:
+                    return None
+                command_id = write.toggle
+            return self._command_class(cluster, command_id)()
+        if write.command_id is None:
             raise InvalidCommandError(f"{cluster.__class__.__name__} state {value!r} cannot be set from MajorDom")
+        command_class = self._command_class(cluster, write.command_id)
+        return command_class(
+            **self._mapper.parse_data_for_command(command_class, {**write.arguments, write.field: value})
+        )
+
+    @staticmethod
+    def _command_class(cluster, command_id: int) -> type[ClusterCommand]:
         return next(
             command_class
             for _, command_class in inspect.getmembers(cluster.Commands, inspect.isclass)
-            if issubclass(command_class, ClusterCommand) and command_class.command_id == command_id
-        )()
+            if issubclass(command_class, ClusterCommand)
+            and getattr(command_class, "is_client", True)
+            and command_class.command_id == command_id
+        )
 
     async def _write_cluster_attribute(
         self, node, endpoint_id: int, cluster_id: int, parameter: MatterParameter, command: DeviceCommand
@@ -1050,12 +1130,18 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 spec: MainParameterSpec | None = cluster_spec
                 while spec is not None:
                     spec_id = spec.command_or_attribute_id
+                    default_params = spec.default_params
                     if spec.is_attribute:
                         # A state toggle also needs every command it taps through.
-                        needed_command_ids = STATE_TOGGLE_COMMANDS.get(AttributeKey(cluster_id, spec_id), {}).values()
+                        write = WRITE_COMMANDS.get(AttributeKey(cluster_id, spec_id))
                         supported = (not supported_attribute_ids or spec_id in supported_attribute_ids) and (
-                            not accepted_command_ids or set(needed_command_ids) <= set(accepted_command_ids)
+                            write is None or write.taps(accepted_command_ids)
                         )
+                        if spec.mode_tags:
+                            default_params = self._mapper.tagged_modes(
+                                endpoint, AttributeKey(cluster_id, spec_id), spec.mode_tags
+                            )
+                            supported = supported and default_params is not None
                         parameter_id = self._mapper.attribute_parameter_uuid(
                             physical_id, endpoint_id, cluster_id, spec_id
                         )
@@ -1065,6 +1151,6 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                             physical_id, endpoint_id, cluster_id, spec_id
                         )
                     if supported and parameter_id in candidates:
-                        return candidates[parameter_id], spec.default_params
+                        return candidates[parameter_id], default_params
                     spec = spec.fallback
         return None, None

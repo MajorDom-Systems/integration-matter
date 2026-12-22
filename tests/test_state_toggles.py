@@ -1,4 +1,5 @@
-"""Main-parameter toggles driven by a state attribute, against the in-process FakeMatterClient.
+"""State attributes set through their cluster's commands (main-parameter toggles and controls), against the
+in-process FakeMatterClient.
 
 The canned on-off light's OnOff cluster is swapped for the cluster under test on the same
 endpoint, so that cluster's main parameter wins. A tap is simulated the way the Hub does it:
@@ -12,18 +13,30 @@ from typing import Any
 import pytest
 from chip.clusters.Objects import (
     ClosureControl,
+    ColorControl,
     DoorLock,
     FanControl,
+    LevelControl,
     MediaPlayback,
+    OnOff,
     OperationalState,
+    RvcCleanMode,
     RvcOperationalState,
+    RvcRunMode,
     ValveConfigurationAndControl,
     WindowCovering,
 )
+from chip.tlv import uint
 from majordom_integration_sdk import Endpoint, InvalidCommandError, Peripherals
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import CredentialsType, ProvidedCredentials
-from majordom_integration_sdk.schemas.parameter import ParameterRole, ParameterVisibility, next_main_parameter_value
+from majordom_integration_sdk.schemas.event import DeviceParameterChange
+from majordom_integration_sdk.schemas.parameter import (
+    ParameterDataType,
+    ParameterRole,
+    ParameterVisibility,
+    next_main_parameter_value,
+)
 from majordom_integration_sdk.testing import RecordingControllerOutput, build_test_platform
 from matter_server.client.models.node import MatterNode
 from matter_server.common.helpers.util import dataclass_from_dict
@@ -31,27 +44,35 @@ from matter_server.common.models import MatterNodeData
 
 from majordom_matter import MatterController
 from majordom_matter.model import MatterDevice, MatterDeviceState, MatterParameterTypeEnum
-from majordom_matter.testing import _FIXTURE, FakeMatterClient, draft_for
+from majordom_matter.testing import _FIXTURE, FakeMatterClient, draft_for, load_on_off_light_node
 
 ENDPOINT = 13
 
 SERVER = Peripherals({"matter": Endpoint("matter", "matter-server", "ws://matter-server")})
 
 
-def _node_with(cluster_id: int, attributes: dict[int, Any], accepted_commands: list[int]) -> MatterNode:
-    """The canned node with its OnOff cluster replaced by `cluster_id` carrying `attributes`."""
+def _node_with(
+    cluster_id: int,
+    attributes: dict[int, Any],
+    accepted_commands: list[int],
+    also: dict[int, tuple[dict[int, Any], list[int]]] | None = None,
+) -> MatterNode:
+    """The canned node with its OnOff cluster replaced by `cluster_id` carrying `attributes`, and the clusters in
+    `also` (their attributes, accepted commands) beside it."""
     data = json.loads(_FIXTURE.read_text())
     paths = data["attributes"]
     for path in [p for p in paths if p.startswith(f"{ENDPOINT}/6/")]:
         del paths[path]
-    prefix = f"{ENDPOINT}/{cluster_id}"
-    paths |= {f"{prefix}/{attribute_id}": value for attribute_id, value in attributes.items()}
-    paths |= {
-        f"{prefix}/65529": accepted_commands,
-        f"{prefix}/65531": [*attributes, 65529, 65531, 65532, 65533],
-        f"{prefix}/65532": 0,
-        f"{prefix}/65533": 1,
-    }
+    clusters = {cluster_id: (attributes, accepted_commands), **(also or {})}
+    for each_id, (each_attributes, each_accepted) in clusters.items():
+        prefix = f"{ENDPOINT}/{each_id}"
+        paths |= {f"{prefix}/{attribute_id}": value for attribute_id, value in each_attributes.items()}
+        paths |= {
+            f"{prefix}/65529": each_accepted,
+            f"{prefix}/65531": [*each_attributes, 65529, 65531, 65532, 65533],
+            f"{prefix}/65532": 0,
+            f"{prefix}/65533": 1,
+        }
     return MatterNode(dataclass_from_dict(MatterNodeData, data))
 
 
@@ -353,5 +374,262 @@ async def test_closure_main_parameter_toggles_by_current_state(
         # Structs can't cycle: a one-value button, and the controller picks the command by state.
         assert main.main_cycle == [ClosureControl.Enums.MainStateEnum.kMoving]
         assert await _tap(controller, fake, device, main) == expected
+    finally:
+        await controller.stop()
+
+
+def _attribute(state: MatterDeviceState, cluster_id: int, attribute_id: int):
+    return next(
+        p
+        for p in state.parameters
+        if p.integration_data.type is MatterParameterTypeEnum.attribute
+        and (p.integration_data.cluster_id, p.integration_data.attribute_id) == (cluster_id, attribute_id)
+    )
+
+
+def _commands(state: MatterDeviceState, cluster_id: int, *command_ids: int):
+    return [
+        p
+        for p in state.parameters
+        if p.integration_data.type is MatterParameterTypeEnum.command
+        and p.integration_data.cluster_id == cluster_id
+        and p.integration_data.command_id in command_ids
+    ]
+
+
+async def _write(controller: MatterController, device: MatterDevice, parameter, value: Any):
+    await controller.send_command(
+        DeviceCommand(device_id=device.id, parameter_id=parameter.id, value=value), device, parameter
+    )
+
+
+async def test_on_off_is_the_main_parameter_and_switches_through_on_and_off(monkeypatch):
+    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
+    try:
+        main = _main(state)
+        assert main.id == _attribute(state, OnOff.id, OnOff.Attributes.OnOff.attribute_id).id
+        assert (main.data_type, main.role, main.visibility) == (
+            ParameterDataType.bool,
+            ParameterRole.control,
+            ParameterVisibility.user,
+        )
+        assert main.value is False and state.can_set_main_parameter(main.id)
+        assert await _tap(controller, fake, device, main) == OnOff.Commands.On()
+        main.value = True
+        assert await _tap(controller, fake, device, main) == OnOff.Commands.Off()
+        # The control replaces the cluster's commands on the user surface; automations can still send them.
+        commands = _commands(state, OnOff.id, 0x00, 0x01, 0x02)
+        assert len(commands) == 3 and {p.visibility for p in commands} == {ParameterVisibility.system}
+    finally:
+        await controller.stop()
+
+
+async def test_on_off_without_on_and_off_commands_toggles(monkeypatch):
+    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node({"13/6/65529": [2]}))
+    try:
+        main = _main(state)
+        assert await _tap(controller, fake, device, main) == OnOff.Commands.Toggle()
+        before = len(fake.sent_commands)
+        await _write(controller, device, main, False)  # already off: nothing to toggle
+        assert len(fake.sent_commands) == before
+    finally:
+        await controller.stop()
+
+
+async def test_level_is_a_control_written_through_move_to_level_with_on_off(monkeypatch):
+    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
+    try:
+        level = _attribute(state, LevelControl.id, LevelControl.Attributes.CurrentLevel.attribute_id)
+        assert (level.role, level.visibility, level.min_value, level.max_value) == (
+            ParameterRole.control,
+            ParameterVisibility.user,
+            1,
+            254,
+        )
+        await _write(controller, device, level, 128)
+        # WithOnOff: setting the brightness of a lamp that is off turns it on (MoveToLevel is ignored while off).
+        assert fake.sent_commands[-1][2] == LevelControl.Commands.MoveToLevelWithOnOff(
+            level=uint(128), transitionTime=uint(0), optionsMask=uint(0), optionsOverride=uint(0)
+        )
+        assert fake.written_attributes == []
+        commands = _commands(state, LevelControl.id, 0x00, 0x04)
+        assert len(commands) == 2 and {p.visibility for p in commands} == {ParameterVisibility.system}
+    finally:
+        await controller.stop()
+
+
+async def test_a_control_the_device_has_no_command_for_stays_a_reading(monkeypatch):
+    controller, _fake, _device, state = await _pair(monkeypatch, load_on_off_light_node({"13/8/65529": [0, 1, 2, 3]}))
+    try:
+        level = _attribute(state, LevelControl.id, LevelControl.Attributes.CurrentLevel.attribute_id)
+        assert (level.role, level.visibility) == (ParameterRole.sensor, ParameterVisibility.user)
+    finally:
+        await controller.stop()
+
+
+_INSTANT = {"transitionTime": uint(0), "optionsMask": uint(0), "optionsOverride": uint(0)}
+_DIRECTION = ColorControl.Enums.DirectionEnum
+_COLOR = {0x00: 10, 0x01: 20, 0x07: 250}  # CurrentHue, CurrentSaturation, ColorTemperatureMireds
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "expected"),
+    [
+        (
+            ColorControl.Attributes.CurrentHue,
+            127,
+            ColorControl.Commands.MoveToHue(hue=uint(127), direction=_DIRECTION(_DIRECTION.kShortest), **_INSTANT),
+        ),
+        (
+            ColorControl.Attributes.CurrentSaturation,
+            200,
+            ColorControl.Commands.MoveToSaturation(saturation=uint(200), **_INSTANT),
+        ),
+        (
+            ColorControl.Attributes.ColorTemperatureMireds,
+            370,
+            ColorControl.Commands.MoveToColorTemperature(colorTemperatureMireds=uint(370), **_INSTANT),
+        ),
+    ],
+)
+async def test_color_controls_write_through_their_move_command(monkeypatch, attribute, value: int, expected):
+    controller, fake, device, state = await _pair(monkeypatch, _node_with(ColorControl.id, _COLOR, [0x00, 0x03, 0x0A]))
+    try:
+        parameter = _attribute(state, ColorControl.id, attribute.attribute_id)
+        assert (parameter.role, parameter.visibility) == (ParameterRole.control, ParameterVisibility.user)
+        await _write(controller, device, parameter, value)
+        assert fake.sent_commands[-1][2] == expected
+    finally:
+        await controller.stop()
+
+
+async def test_color_controls_follow_the_commands_the_device_accepts(monkeypatch):
+    controller, _fake, _device, state = await _pair(monkeypatch, _node_with(ColorControl.id, _COLOR, [0x0A]))
+    try:
+        roles = {attribute_id: _attribute(state, ColorControl.id, attribute_id).role for attribute_id in _COLOR}
+        assert roles == {0x00: ParameterRole.sensor, 0x01: ParameterRole.sensor, 0x07: ParameterRole.control}
+    finally:
+        await controller.stop()
+
+
+async def test_cover_lift_goes_to_any_percentage_and_keeps_its_commands(monkeypatch):
+    node = _node_with(
+        WindowCovering.id, {WindowCovering.Attributes.CurrentPositionLiftPercentage.attribute_id: 0}, [0, 1, 2, 5]
+    )
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        lift = _main(state)
+        await _write(controller, device, lift, 40)
+        assert fake.sent_commands[-1][2] == WindowCovering.Commands.GoToLiftPercentage(
+            liftPercent100thsValue=uint(4000)
+        )
+        await _write(controller, device, lift, 100)
+        assert fake.sent_commands[-1][2] == WindowCovering.Commands.DownOrClose()
+        commands = _commands(state, WindowCovering.id, 0, 1, 2, 5)
+        assert len(commands) == 4 and {p.visibility for p in commands} == {ParameterVisibility.user}
+    finally:
+        await controller.stop()
+
+
+async def _events_after_tap(monkeypatch, report: Any = None) -> tuple[FakeMatterClient, list, Any]:
+    monkeypatch.setattr(MatterController, "_REPORT_WINDOW", 0.05)
+    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
+    output = controller.output
+    assert isinstance(output, RecordingControllerOutput)
+    try:
+        main = _main(state)
+        output.events.clear()
+        await _tap(controller, fake, device, main)  # On
+        if report is not None:
+            fake.fire_attribute_update("13/6/0", report)
+        await asyncio.sleep(0.2)
+        events = [(e.parameter_id, e.value) for e in output.events if isinstance(e, DeviceParameterChange)]
+        return fake, events, main
+    finally:
+        await controller.stop()
+
+
+async def test_a_command_the_device_ignores_rolls_the_value_back(monkeypatch):
+    # No report: the device kept its state (Matter subscriptions report changes only), so it is read back.
+    fake, events, main = await _events_after_tap(monkeypatch)
+    assert fake.read_attributes == [(fake._node.node_id, "13/6/0")]
+    assert events == [(main.id, False)]
+
+
+async def test_a_reported_command_is_not_read_back(monkeypatch):
+    fake, events, main = await _events_after_tap(monkeypatch, report=True)
+    assert fake.read_attributes == []
+    assert events == [(main.id, True)]
+
+
+def _mode(label: str, mode: int, *tags: int) -> dict[str, Any]:
+    """A ModeOptionStruct as matterjs-server sends it: keyed by field id."""
+    return {"0": label, "1": mode, "2": [{"1": tag} for tag in tags]}
+
+
+_IDLE, _CLEANING, _MAPPING = 0x4000, 0x4001, 0x4002
+_RUN_MODES = [_mode("Mapping", 0, _MAPPING), _mode("Idle", 1, _IDLE), _mode("Cleaning", 2, _CLEANING)]
+_RUN_MODE = RvcRunMode.Attributes.CurrentMode.attribute_id
+_SUPPORTED = RvcRunMode.Attributes.SupportedModes.attribute_id
+_PAUSE_RESUME = ({RvcOperationalState.Attributes.OperationalState.attribute_id: 66}, [0x00, 0x03, 0x80])
+
+
+async def test_vacuum_run_mode_is_the_main_parameter_and_starts_a_clean_from_idle(monkeypatch):
+    node = _node_with(
+        RvcRunMode.id, {_SUPPORTED: _RUN_MODES, _RUN_MODE: 1}, [0x00], also={RvcOperationalState.id: _PAUSE_RESUME}
+    )
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        main = _main(state)
+        assert main.id == _attribute(state, RvcRunMode.id, _RUN_MODE).id
+        assert (main.data_type, main.role, main.visibility) == (
+            ParameterDataType.enum,
+            ParameterRole.control,
+            ParameterVisibility.user,
+        )
+        assert main.valid_values == {0: "Mapping", 1: "Idle", 2: "Cleaning"}
+        # Idle↔Cleaning, the first mode tagged with each: from idle (docked) a tap starts a clean, and stops it
+        assert main.default_value == {1, 2} and state.can_set_main_parameter(main.id)
+        assert await _tap(controller, fake, device, main) == RvcRunMode.Commands.ChangeToMode(newMode=uint(2))
+        main.value = 2
+        assert await _tap(controller, fake, device, main) == RvcRunMode.Commands.ChangeToMode(newMode=uint(1))
+        await _write(controller, device, main, 0)
+        assert fake.sent_commands[-1][2] == RvcRunMode.Commands.ChangeToMode(newMode=uint(0))
+        [change_to_mode] = _commands(state, RvcRunMode.id, 0x00)
+        assert change_to_mode.visibility is ParameterVisibility.system  # set through CurrentMode
+        [go_home] = _commands(state, RvcOperationalState.id, 0x80)
+        assert go_home.visibility is ParameterVisibility.user
+    finally:
+        await controller.stop()
+
+
+async def test_vacuum_without_tagged_run_modes_pauses_and_resumes(monkeypatch):
+    modes = [_mode("Idle", 0), _mode("Cleaning", 1)]  # untagged: which one cleans is unknown
+    node = _node_with(
+        RvcRunMode.id, {_SUPPORTED: modes, _RUN_MODE: 0}, [0x00], also={RvcOperationalState.id: _PAUSE_RESUME}
+    )
+    controller, _fake, _device, state = await _pair(monkeypatch, node)
+    try:
+        main = _main(state)
+        assert main.id == _attribute(state, RvcOperationalState.id, 0x04).id
+        assert _attribute(state, RvcRunMode.id, _RUN_MODE).valid_values == {0: "Idle", 1: "Cleaning"}
+    finally:
+        await controller.stop()
+
+
+async def test_vacuum_clean_mode_is_a_control_with_the_devices_modes(monkeypatch):
+    clean_modes = [_mode("Vacuum", 3, 0x4001), _mode("Mop", 7, 0x4002), _mode("Deep", 9, 0x4000, 0x0007)]
+    attributes = {RvcCleanMode.Attributes.SupportedModes.attribute_id: clean_modes, 0x01: 3}
+    controller, fake, device, state = await _pair(monkeypatch, _node_with(RvcCleanMode.id, attributes, [0x00]))
+    try:
+        clean_mode = _attribute(state, RvcCleanMode.id, RvcCleanMode.Attributes.CurrentMode.attribute_id)
+        assert (clean_mode.data_type, clean_mode.role, clean_mode.visibility, clean_mode.valid_values) == (
+            ParameterDataType.enum,
+            ParameterRole.control,
+            ParameterVisibility.user,
+            {3: "Vacuum", 7: "Mop", 9: "Deep"},
+        )
+        await _write(controller, device, clean_mode, 7)
+        assert fake.sent_commands[-1][2] == RvcCleanMode.Commands.ChangeToMode(newMode=uint(7))
     finally:
         await controller.stop()

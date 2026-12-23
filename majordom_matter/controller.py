@@ -49,6 +49,7 @@ from .mapper import MatterMapper
 from .matter_spec import (
     CATEGORIES,
     CLOSURE_MAIN_STATE,
+    LOAD_SWITCHES,
     MAIN_PARAMETER_BY_CLUSTER,
     STATE_TOGGLE_ATTRIBUTES,
     STATE_TOGGLE_COMMANDS,
@@ -237,7 +238,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             for _, endpoint in sorted(node.endpoints.items())
             for device_type in sorted(endpoint.device_types, key=lambda listed: listed.device_type)
         ]
-        return DeviceCategory.main_of(CATEGORIES[number] for number in types if number in CATEGORIES)
+        category = DeviceCategory.main_of(CATEGORIES[number] for number in types if number in CATEGORIES)
+        return None if category == DeviceCategory.other and LOAD_SWITCHES.intersection(types) else category
 
     def _fabric_discovery(self, node: MatterNode) -> Discovery | None:
         if 0 not in node.endpoints:

@@ -1201,7 +1201,9 @@ async def test_a_paired_node_is_not_offered_while_the_hub_saves_it(controller):
         (263, "sensors"),
         (118, "fire_protection"),
         (66, "leak_protection"),
-        (266, "other"),
+        (15, "other"),
+        (266, None),  # a plug: what it drives may be a garage door
+        (271, None),
         (0xFFF1, None),
         (None, None),
     ],
@@ -1221,7 +1223,11 @@ async def test_a_device_on_the_network_is_offered_under_its_category(controller,
         ({"13/29/0": [769, 10]}, "security"),
         ({"13/29/0": [263, 262]}, "sensors"),
         ({"13/29/0": [266], "14/29/0": [770]}, "climate"),  # a plug that measures the temperature
-        ({"13/29/0": [266, 17]}, "other"),
+        ({"13/29/0": [266, 257]}, "light"),
+        ({"13/29/0": [266, 10]}, "security"),
+        ({"13/29/0": [15, 17]}, "other"),
+        ({"13/29/0": [266], "14/29/0": [15]}, None),  # with a button
+        ({"13/29/0": [266, 1296]}, None),  # a plug that meters what it drives
         ({"13/29/0": [17]}, None),  # a power source says nothing of what it powers
     ],
 )

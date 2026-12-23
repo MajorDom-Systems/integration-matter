@@ -25,7 +25,7 @@ from majordom_integration_sdk.schemas.parameter import (
 from .matter_spec_ha import MATTER_HA_ATTRIBUTE_UX
 
 # A device type's category, by its number in the Matter Device Library. Not here: the utility types every node may list
-# beside its own (root node, power source, OTA, bridged node, secondary network interface)
+# beside its own (root node, power source, OTA, bridged node, secondary network interface, electrical sensor)
 CATEGORIES: dict[int, DeviceCategory] = {
     0x0100: DeviceCategory.light,  # on/off light
     0x0101: DeviceCategory.light,  # dimmable light
@@ -60,7 +60,6 @@ CATEGORIES: dict[int, DeviceCategory] = {
     0x0107: DeviceCategory.sensors,  # occupancy sensor
     0x0305: DeviceCategory.sensors,  # pressure sensor
     0x0306: DeviceCategory.sensors,  # flow sensor
-    0x0510: DeviceCategory.sensors,  # electrical sensor
     0x0850: DeviceCategory.sensors,  # on/off sensor
     0x0076: DeviceCategory.fire_protection,  # smoke/CO alarm
     0x0041: DeviceCategory.leak_protection,  # water freeze detector
@@ -84,16 +83,16 @@ CATEGORIES: dict[int, DeviceCategory] = {
     0x007C: DeviceCategory.other,  # laundry dryer
     0x0090: DeviceCategory.other,  # network infrastructure manager
     0x0091: DeviceCategory.other,  # thread border router
-    0x010A: DeviceCategory.other,  # on/off plug-in unit
-    0x010B: DeviceCategory.other,  # dimmable plug-in unit
-    0x010F: DeviceCategory.other,  # mounted on/off control
-    0x0110: DeviceCategory.other,  # mounted dimmable load control
     0x0303: DeviceCategory.other,  # pump
     0x0304: DeviceCategory.other,  # pump controller
     0x050C: DeviceCategory.other,  # EV charger
     0x050D: DeviceCategory.other,  # device energy management
     0x0840: DeviceCategory.other,  # control bridge
 }
+
+# On/off and dimmable plugs and mounted controls. What they drive may be a garage door: with no category the app tells
+# it by the name
+LOAD_SWITCHES: set[int] = {0x010A, 0x010B, 0x010F, 0x0110}
 
 SYSTEM_CLUSTERS: set[int] = {
     0x3,  # Identify

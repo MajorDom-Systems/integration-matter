@@ -14,6 +14,7 @@ from chip.tlv import (
     UINT32_MAX,
     UINT64_MAX,
 )
+from majordom_integration_sdk.schemas.device import DeviceCategory
 from majordom_integration_sdk.schemas.parameter import (
     ParameterDataType,
     ParameterRole,
@@ -22,6 +23,77 @@ from majordom_integration_sdk.schemas.parameter import (
 )
 
 from .matter_spec_ha import MATTER_HA_ATTRIBUTE_UX
+
+# A device type's category, by its number in the Matter Device Library. Not here: the utility types every node may list
+# beside its own (root node, power source, OTA, bridged node, secondary network interface)
+CATEGORIES: dict[int, DeviceCategory] = {
+    0x0100: DeviceCategory.light,  # on/off light
+    0x0101: DeviceCategory.light,  # dimmable light
+    0x0103: DeviceCategory.light,  # on/off light switch
+    0x0104: DeviceCategory.light,  # dimmer switch
+    0x0105: DeviceCategory.light,  # color dimmer switch
+    0x010C: DeviceCategory.light,  # color temperature light
+    0x010D: DeviceCategory.light,  # extended color light
+    0x002B: DeviceCategory.climate,  # fan
+    0x002C: DeviceCategory.climate,  # air quality sensor
+    0x002D: DeviceCategory.climate,  # air purifier
+    0x0072: DeviceCategory.climate,  # room air conditioner
+    0x0300: DeviceCategory.climate,  # heating/cooling unit
+    0x0301: DeviceCategory.climate,  # thermostat
+    0x0302: DeviceCategory.climate,  # temperature sensor
+    0x0307: DeviceCategory.climate,  # humidity sensor
+    0x0309: DeviceCategory.climate,  # heat pump
+    0x050F: DeviceCategory.climate,  # water heater
+    0x0022: DeviceCategory.multimedia,  # speaker
+    0x0023: DeviceCategory.multimedia,  # casting video player
+    0x0024: DeviceCategory.multimedia,  # content app
+    0x0028: DeviceCategory.multimedia,  # basic video player
+    0x0029: DeviceCategory.multimedia,  # casting video client
+    0x002A: DeviceCategory.multimedia,  # video remote control
+    0x000A: DeviceCategory.security,  # door lock
+    0x000B: DeviceCategory.security,  # door lock controller
+    0x0015: DeviceCategory.security,  # contact sensor
+    0x0202: DeviceCategory.security,  # window covering
+    0x0203: DeviceCategory.security,  # window covering controller
+    0x0044: DeviceCategory.sensors,  # rain sensor
+    0x0106: DeviceCategory.sensors,  # light sensor
+    0x0107: DeviceCategory.sensors,  # occupancy sensor
+    0x0305: DeviceCategory.sensors,  # pressure sensor
+    0x0306: DeviceCategory.sensors,  # flow sensor
+    0x0510: DeviceCategory.sensors,  # electrical sensor
+    0x0850: DeviceCategory.sensors,  # on/off sensor
+    0x0076: DeviceCategory.fire_protection,  # smoke/CO alarm
+    0x0041: DeviceCategory.leak_protection,  # water freeze detector
+    0x0042: DeviceCategory.leak_protection,  # water valve
+    0x0043: DeviceCategory.leak_protection,  # water leak detector
+    0x000E: DeviceCategory.other,  # aggregator (a bridge)
+    0x000F: DeviceCategory.other,  # generic switch
+    0x0017: DeviceCategory.other,  # solar power
+    0x0018: DeviceCategory.other,  # battery storage
+    0x0027: DeviceCategory.other,  # mode select
+    0x0070: DeviceCategory.other,  # refrigerator
+    0x0071: DeviceCategory.other,  # temperature controlled cabinet
+    0x0073: DeviceCategory.other,  # laundry washer
+    0x0074: DeviceCategory.other,  # robotic vacuum cleaner
+    0x0075: DeviceCategory.other,  # dishwasher
+    0x0077: DeviceCategory.other,  # cook surface
+    0x0078: DeviceCategory.other,  # cooktop
+    0x0079: DeviceCategory.other,  # microwave oven
+    0x007A: DeviceCategory.other,  # extractor hood
+    0x007B: DeviceCategory.other,  # oven
+    0x007C: DeviceCategory.other,  # laundry dryer
+    0x0090: DeviceCategory.other,  # network infrastructure manager
+    0x0091: DeviceCategory.other,  # thread border router
+    0x010A: DeviceCategory.other,  # on/off plug-in unit
+    0x010B: DeviceCategory.other,  # dimmable plug-in unit
+    0x010F: DeviceCategory.other,  # mounted on/off control
+    0x0110: DeviceCategory.other,  # mounted dimmable load control
+    0x0303: DeviceCategory.other,  # pump
+    0x0304: DeviceCategory.other,  # pump controller
+    0x050C: DeviceCategory.other,  # EV charger
+    0x050D: DeviceCategory.other,  # device energy management
+    0x0840: DeviceCategory.other,  # control bridge
+}
 
 SYSTEM_CLUSTERS: set[int] = {
     0x3,  # Identify

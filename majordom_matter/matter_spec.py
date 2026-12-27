@@ -417,26 +417,21 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
 class WriteCommand(NamedTuple):
     """How a value set on a read-only state attribute reaches the device: a value in `by_value` sends that
     argument-less command; any other value sends `command_id` with the value as its `field`, plus `arguments`
-    (scaled per COMMAND_FIELD_SCALE). `toggle` stands in for a `by_value` command the device doesn't accept."""
+    (scaled per COMMAND_FIELD_SCALE)."""
 
     by_value: dict[Any, int] = {}
     command_id: int | None = None
     field: str = ""
     arguments: dict[str, Any] = {}
-    toggle: int | None = None
 
     def is_accepted(self, accepted_command_ids: list[int]) -> bool:
         """Whether the device takes any of these commands; an empty list means it didn't report them."""
-        commands = {*self.by_value.values(), self.command_id, self.toggle}
+        commands = {*self.by_value.values(), self.command_id}
         return not accepted_command_ids or not commands.isdisjoint(accepted_command_ids)
 
     def taps(self, accepted_command_ids: list[int]) -> bool:
         """Whether every main-parameter tap (a `by_value` value) goes through on the device."""
-        return (
-            not accepted_command_ids
-            or set(self.by_value.values()) <= set(accepted_command_ids)
-            or self.toggle in accepted_command_ids
-        )
+        return not accepted_command_ids or set(self.by_value.values()) <= set(accepted_command_ids)
 
 
 _INSTANTLY = {"transitionTime": 0, "optionsMask": 0, "optionsOverride": 0}
@@ -447,7 +442,7 @@ _INSTANTLY = {"transitionTime": 0, "optionsMask": 0, "optionsOverride": 0}
 # (a bool cycles by itself): the Hub sends the next value, and the controller sends the command for it. A state
 # outside the cycle taps to the cycle's first (lowest) value — the safer direction.
 WRITE_COMMANDS: dict[AttributeKey, WriteCommand] = {
-    AttributeKey(0x006, 0x0): WriteCommand({False: 0x00, True: 0x01}, toggle=0x02),  # OnOff.OnOff Off / On
+    AttributeKey(0x006, 0x0): WriteCommand({False: 0x00, True: 0x01}),  # OnOff.OnOff Off / On
     # LevelControl.CurrentLevel: WithOnOff, as a brightness set on a lamp that is off turns it on (MoveToLevel is
     # ignored while it's off)
     AttributeKey(0x008, 0x0): WriteCommand(command_id=0x04, field="level", arguments=_INSTANTLY),

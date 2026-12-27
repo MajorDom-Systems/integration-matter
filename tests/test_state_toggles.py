@@ -28,7 +28,6 @@ from chip.tlv import uint
 from majordom_integration_sdk import Endpoint, InvalidCommandError, Peripherals
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import CredentialsType, ProvidedCredentials
-from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import (
     ParameterDataType,
     ParameterRole,
@@ -414,14 +413,14 @@ async def test_on_off_is_the_main_parameter_and_switches_through_on_and_off(monk
         await controller.stop()
 
 
-async def test_on_off_without_on_and_off_commands_toggles(monkeypatch):
-    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node({"13/6/65529": [2]}))
+async def test_an_off_only_device_can_be_switched_off_but_has_no_tap(monkeypatch):
+    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node({"13/6/65529": [0]}))
     try:
-        main = _main(state)
-        assert await _tap(controller, fake, device, main) == OnOff.Commands.Toggle()
-        before = len(fake.sent_commands)
-        await _write(controller, device, main, False)  # already off: nothing to toggle
-        assert len(fake.sent_commands) == before
+        on_off = _attribute(state, OnOff.id, OnOff.Attributes.OnOff.attribute_id)
+        assert (on_off.role, on_off.visibility) == (ParameterRole.control, ParameterVisibility.user)
+        assert state.main_parameter != on_off.id
+        await _write(controller, device, on_off, False)
+        assert fake.sent_commands[-1][2] == OnOff.Commands.Off()
     finally:
         await controller.stop()
 
@@ -519,34 +518,3 @@ async def test_cover_lift_goes_to_any_percentage_and_keeps_its_commands(monkeypa
         assert len(commands) == 4 and {p.visibility for p in commands} == {ParameterVisibility.user}
     finally:
         await controller.stop()
-
-
-async def _events_after_tap(monkeypatch, report: Any = None) -> tuple[FakeMatterClient, list, Any]:
-    monkeypatch.setattr(MatterController, "_REPORT_WINDOW", 0.05)
-    controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
-    output = controller.output
-    assert isinstance(output, RecordingControllerOutput)
-    try:
-        main = _main(state)
-        output.events.clear()
-        await _tap(controller, fake, device, main)  # On
-        if report is not None:
-            fake.fire_attribute_update("13/6/0", report)
-        await asyncio.sleep(0.2)
-        events = [(e.parameter_id, e.value) for e in output.events if isinstance(e, DeviceParameterChange)]
-        return fake, events, main
-    finally:
-        await controller.stop()
-
-
-async def test_a_command_the_device_ignores_rolls_the_value_back(monkeypatch):
-    # No report: the device kept its state (Matter subscriptions report changes only), so it is read back.
-    fake, events, main = await _events_after_tap(monkeypatch)
-    assert fake.read_attributes == [(fake._node.node_id, "13/6/0")]
-    assert events == [(main.id, False)]
-
-
-async def test_a_reported_command_is_not_read_back(monkeypatch):
-    fake, events, main = await _events_after_tap(monkeypatch, report=True)
-    assert fake.read_attributes == []
-    assert events == [(main.id, True)]

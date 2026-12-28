@@ -1198,6 +1198,52 @@ async def test_a_paired_node_is_not_offered_while_the_hub_saves_it(controller):
     assert ctrl.discoveries == {}
 
 
+@pytest.mark.parametrize(
+    "device_type, category",
+    [
+        (10, "security"),
+        (514, "security"),
+        (269, "light"),
+        (263, "sensors"),
+        (118, "fire_protection"),
+        (66, "leak_protection"),
+        (15, "other"),
+        (266, None),  # a plug: what it drives may be a garage door
+        (271, None),
+        (0xFFF1, None),
+        (None, None),
+    ],
+)
+async def test_a_device_on_the_network_is_offered_under_its_category(controller, device_type, category):
+    ctrl, _ = controller
+    node = CommissionableNodeData(instance_name="TWIN", addresses=["fd00::2"], device_type=device_type)
+    ctrl._heard_over_mdns(node, asyncio.get_running_loop().time())
+    await ctrl._offer_advertisements()
+    assert ctrl.discoveries[ctrl._mapper.discovery_uuid("TWIN")].device_category == category
+
+
+@pytest.mark.parametrize(
+    "types, category",
+    [
+        ({"13/29/0": [256]}, "light"),
+        ({"13/29/0": [769, 10]}, "security"),
+        ({"13/29/0": [263, 262]}, "sensors"),
+        ({"13/29/0": [266], "14/29/0": [770]}, "climate"),  # a plug that measures the temperature
+        ({"13/29/0": [266, 257]}, "light"),
+        ({"13/29/0": [266, 10]}, "security"),
+        ({"13/29/0": [15, 17]}, "other"),
+        ({"13/29/0": [266], "14/29/0": [15]}, None),  # with a button
+        ({"13/29/0": [266, 1296]}, None),  # a plug that meters what it drives
+        ({"13/29/0": [17]}, None),  # a power source says nothing of what it powers
+    ],
+)
+async def test_a_node_on_the_fabric_is_offered_under_its_endpoints_category(controller, types, category):
+    ctrl, _ = controller
+    listed = {path: [{"0": number, "1": 1} for number in numbers] for path, numbers in types.items()}
+    offered = ctrl._fabric_discovery(load_on_off_light_node(listed))
+    assert offered.device_category == category
+
+
 async def test_a_pairing_the_hub_never_saved_is_offered_again_as_its_fabric_node(controller, monkeypatch):
     ctrl, output = controller
     monkeypatch.setattr("majordom_matter.controller.UNSAVED_PAIRING_TIMEOUT", 0.05)

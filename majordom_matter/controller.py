@@ -39,7 +39,13 @@ from majordom_integration_sdk import (
 from majordom_integration_sdk.capabilities import BLE_ROUTER, BLEDiscoveryInfo, BLERouter
 from majordom_integration_sdk.schemas.base import NonEmptyStr
 from majordom_integration_sdk.schemas.command import DeviceCommand
-from majordom_integration_sdk.schemas.device import CredentialsType, Discovery, ParameterState, ProvidedCredentials
+from majordom_integration_sdk.schemas.device import (
+    CredentialsType,
+    DeviceCategory,
+    Discovery,
+    ParameterState,
+    ProvidedCredentials,
+)
 from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterRole, ParameterVisibility
 from matter_server.client.exceptions import InvalidState, NotConnected, TransportError
@@ -54,8 +60,10 @@ from majordom_matter.client import MatterClient
 from .exceptions import MatterUnexpectedError
 from .mapper import MatterMapper
 from .matter_spec import (
+    CATEGORIES,
     CLOSURE_MAIN_STATE,
     COMMAND_WRITTEN_ATTRIBUTES,
+    LOAD_SWITCHES,
     MAIN_PARAMETER_BY_CLUSTER,
     WRITE_COMMANDS,
     AttributeKey,
@@ -275,6 +283,16 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._unsaved_pairings.pop(node.node_id, None)
         await self._offer_fabric_node(node)
 
+    @staticmethod
+    def _category(node: MatterNode) -> DeviceCategory | None:
+        types = [
+            device_type.device_type
+            for _, endpoint in sorted(node.endpoints.items())
+            for device_type in sorted(endpoint.device_types, key=lambda listed: listed.device_type)
+        ]
+        category = DeviceCategory.main_of(CATEGORIES[number] for number in types if number in CATEGORIES)
+        return None if category == DeviceCategory.other and LOAD_SWITCHES.intersection(types) else category
+
     def _fabric_discovery(self, node: MatterNode) -> Discovery | None:
         if 0 not in node.endpoints:
             return None
@@ -286,7 +304,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             transport=NonEmptyStr(self._node_transport(node) or "IP"),
             device_name=NonEmptyStr(node.device_info.productName or "Unknown"),
             device_manufacturer=node.device_info.vendorName or str(node.device_info.vendorID),
-            device_category=None,
+            device_category=self._category(node),
             device_icon=None,
         )
 
@@ -884,7 +902,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             transport=NonEmptyStr(transport),
             device_name=NonEmptyStr(name),
             device_manufacturer=self._vendor(vendor_id) if vendor_id is not None else None,
-            device_category=str(device_type) if device_type is not None else None,
+            device_category=CATEGORIES.get(device_type) if device_type is not None else None,
             device_icon=None,
         )
 

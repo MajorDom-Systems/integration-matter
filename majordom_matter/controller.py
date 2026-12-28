@@ -44,6 +44,7 @@ from majordom_integration_sdk.schemas.device import (
     DeviceCategory,
     Discovery,
     ParameterState,
+    ProductIdentity,
     ProvidedCredentials,
 )
 from majordom_integration_sdk.schemas.event import DeviceParameterChange
@@ -120,6 +121,7 @@ class _Advertisement:
 
     vendor_id: int | None
     discriminator: int | None
+    product_id: int | None
     mdns: CommissionableNodeData | None = None
     mdns_heard_at: float = -math.inf
     ble_name: str | None = None
@@ -306,6 +308,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=node.device_info.vendorName or str(node.device_info.vendorID),
             device_category=self._category(node),
             device_icon=None,
+            product=_node_product(node),
         )
 
     async def stop(self):
@@ -552,6 +555,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         draft.transport = self._node_transport(node) or draft.transport
         # Manufacturer-provided, read-only description (BasicInformation product label).
         draft.description = getattr(node.device_info, "productLabel", None) or None
+        draft.product = _node_product(node)
         draft.integration_data.node_id = node.node_id
         if self._majordom_descoveries.pop(discovery.id, None) is not None and discovery.id != self._by_code_id:
             await self.output.controller_did_lose_discovery(self, discovery.id)
@@ -635,6 +639,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         if not node.available:
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
+        state.product = _node_product(node)  # devices paired before it was known get it too
         self._read_parameters(state, node)
         await self._replace_unusable_main_parameter(device, state)
         return state
@@ -840,7 +845,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                     node.instance_name or f"{node.vendor_id}_{node.product_id}_{address}"
                 )
         advertisement = self._advertisements.setdefault(
-            discovery_id, _Advertisement(node.vendor_id, node.long_discriminator)
+            discovery_id, _Advertisement(node.vendor_id, node.long_discriminator, node.product_id)
         )
         advertisement.mdns, advertisement.mdns_heard_at = node, heard_at
 
@@ -904,6 +909,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=self._vendor(vendor_id) if vendor_id is not None else None,
             device_category=CATEGORIES.get(device_type) if device_type is not None else None,
             device_icon=None,
+            product=_product(vendor_id, advertisement.product_id),
         )
 
     def _generic_name(self, advertisement: _Advertisement) -> str:
@@ -983,7 +989,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             return
         discriminator, vendor_id, product_id = parsed
         advertisement = self._advertisements.setdefault(
-            self._commissionable_id(discriminator, vendor_id, product_id), _Advertisement(vendor_id, discriminator)
+            self._commissionable_id(discriminator, vendor_id, product_id),
+            _Advertisement(vendor_id, discriminator, product_id),
         )
         advertisement.ble_addresses.add(info.device.address)
         advertisement.ble_name = info.advertisement.local_name or advertisement.ble_name
@@ -1281,3 +1288,24 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                         return candidates[parameter_id], default_params
                     spec = spec.fallback
         return None, None
+
+
+def _product(vendor_id: int | None, product_id: int | None, **fields: str | None) -> ProductIdentity:
+    """Ids in decimal, as the DCL (the Hub finds the picture through it) keys its models."""
+    return ProductIdentity(
+        namespace="matter",
+        vendor_id=str(vendor_id) if vendor_id else None,
+        product_id=str(product_id) if product_id else None,
+        **fields,
+    )
+
+
+def _node_product(node: MatterNode) -> ProductIdentity:
+    info = node.device_info
+    return _product(
+        info.vendorID,
+        info.productID,
+        model=info.productName or None,
+        manufacturer=info.vendorName or None,
+        product_url=getattr(info, "productURL", None) or None,
+    )

@@ -26,6 +26,7 @@ from matter_server.common.helpers.util import parse_value
 
 from .matter_spec import (
     ATTRIBUTE_MIN_STEPS,
+    ATTRIBUTE_RANGES,
     ATTRIBUTE_SCALE,
     ATTRIBUTE_UNITS,
     COMMAND_FIELD_SCALE,
@@ -543,7 +544,8 @@ class MatterMapper:
             if modes := self.supported_modes(endpoint, key):
                 valid_values = {m["mode"]: m["label"] for m in modes}
 
-            min_value, max_value = self.get_min_max_value(attribute, raw_value)  # priority 3: wire-type range
+            # priority 2: spec table, 3: wire-type range
+            min_value, max_value = ATTRIBUTE_RANGES.get(key) or self.get_min_max_value(attribute, raw_value)
             min_value, max_value = self.resolve_runtime_bounds(  # priority 1: device's own limit attrs
                 key, cluster_id, endpoint, name, min_value, max_value
             )

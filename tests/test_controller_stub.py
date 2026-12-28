@@ -237,6 +237,17 @@ async def test_identify_sends_identify_command(controller):
     assert all(cmd.identifyTime == 5 for cmd in sent)  # 0 would stop it
 
 
+async def test_identify_of_a_device_that_cannot_says_so(controller, monkeypatch):
+    ctrl, _output = controller
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    monkeypatch.setattr(type(ctrl._require_node(device)), "has_cluster", lambda *_: False)
+
+    with pytest.raises(InvalidCommandError, match="can't identify itself"):
+        await ctrl.identify(device)
+
+
 async def test_start_populates_discoveries_and_stop_clears(controller):
     # start() ran in the fixture and should have surfaced the canned node as a discovery;
     # stop() must clear that state (background tasks + discoveries) without error.

@@ -621,8 +621,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._node_availability.pop(device.physical_id, None)
         self._commissioned = {id: node_id for id, node_id in self._commissioned.items() if node_id != device.node_id}
 
-    async def identify(self, device: MatterDevice):
-        command = Identify.Commands.Identify(identifyTime=uint(5))  # seconds; 0, the default, stops it
+    async def identify(self, device: MatterDevice, seconds: int = 5):
+        command = Identify.Commands.Identify(identifyTime=uint(seconds))  # Matter's default of 0 stops it
         node = self._require_node(device)
         endpoint_ids = [endpoint_id for endpoint_id in node.endpoints if node.has_cluster(Identify.id, endpoint_id)]
         if not endpoint_ids:

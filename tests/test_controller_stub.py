@@ -226,9 +226,9 @@ async def test_identify_sends_identify_command(controller):
 
     await ctrl.identify(device)
     # The on-off-light carries the Identify cluster (3) on its application endpoint.
-    assert any(isinstance(cmd, Identify.Commands.Identify) for _n, _ep, cmd in ctrl._matter_client.sent_commands), (
-        "identify should send an Identify command to the node's Identify cluster"
-    )
+    sent = [cmd for _n, _ep, cmd in ctrl._matter_client.sent_commands if isinstance(cmd, Identify.Commands.Identify)]
+    assert sent, "identify should send an Identify command to the node's Identify cluster"
+    assert all(cmd.identifyTime == 10 for cmd in sent)  # 0 would stop it
 
 
 async def test_start_populates_discoveries_and_stop_clears(controller):

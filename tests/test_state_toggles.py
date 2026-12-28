@@ -514,7 +514,40 @@ async def test_cover_lift_goes_to_any_percentage_and_keeps_its_commands(monkeypa
         )
         await _write(controller, device, lift, 100)
         assert fake.sent_commands[-1][2] == WindowCovering.Commands.DownOrClose()
-        commands = _commands(state, WindowCovering.id, 0, 1, 2, 5)
-        assert len(commands) == 4 and {p.visibility for p in commands} == {ParameterVisibility.user}
+        commands = _commands(state, WindowCovering.id, 0, 1, 2)
+        assert len(commands) == 3 and {p.visibility for p in commands} == {ParameterVisibility.user}
+        [go_to_lift] = _commands(state, WindowCovering.id, 5)
+        assert go_to_lift.visibility is ParameterVisibility.system
+    finally:
+        await controller.stop()
+
+
+async def test_color_commands_the_controls_replace_are_hidden(monkeypatch):
+    accepted = [0x00, 0x03, 0x06, 0x07, 0x0A]
+    controller, _fake, _device, state = await _pair(monkeypatch, _node_with(ColorControl.id, _COLOR, accepted))
+    try:
+        commands = _commands(state, ColorControl.id, *accepted)
+        assert len(commands) == 5 and {p.visibility for p in commands} == {ParameterVisibility.system}
+    finally:
+        await controller.stop()
+
+
+@pytest.mark.parametrize(
+    ("attribute", "maximum"),
+    [
+        (ColorControl.Attributes.CurrentHue, 254),
+        (ColorControl.Attributes.CurrentSaturation, 254),
+        (WindowCovering.Attributes.CurrentPositionLiftPercentage, 100),
+        (WindowCovering.Attributes.CurrentPositionTiltPercentage, 100),
+        (FanControl.Attributes.PercentSetting, 100),
+        (FanControl.Attributes.PercentCurrent, 100),
+    ],
+)
+async def test_ranges_end_at_the_spec_limit_rather_than_the_wire_type(monkeypatch, attribute, maximum: int):
+    node = _node_with(attribute.cluster_id, {attribute.attribute_id: 10}, [])
+    controller, _fake, _device, state = await _pair(monkeypatch, node)
+    try:
+        parameter = _attribute(state, attribute.cluster_id, attribute.attribute_id)
+        assert (parameter.min_value, parameter.max_value) == (0, maximum)
     finally:
         await controller.stop()

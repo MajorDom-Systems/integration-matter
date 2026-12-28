@@ -77,7 +77,10 @@ SYSTEM_COMMANDS: set[tuple[int, int]] = {
     (0x008, 0x4),  # LevelControl MoveToLevel / MoveToLevelWithOnOff
     (0x300, 0x0),
     (0x300, 0x3),
-    (0x300, 0xA),  # ColorControl MoveToHue / MoveToSaturation / MoveToColorTemperature
+    (0x300, 0x6),
+    (0x300, 0x7),
+    (0x300, 0xA),  # ColorControl MoveToHue / MoveToSaturation / hue+sat / color / MoveToColorTemperature
+    (0x102, 0x5),  # WindowCovering GoToLiftPercentage
 }
 
 SYSTEM_ATTRIBUTES: set[int] = {
@@ -257,6 +260,17 @@ ATTRIBUTE_MIN_STEPS: dict[AttributeKey, int | float] = {
 }
 
 
+# The spec's limits where they are tighter than the attribute's wire type.
+ATTRIBUTE_RANGES: dict[AttributeKey, ValueRange] = {
+    AttributeKey(0x300, 0x0): ValueRange(0, 254),  # ColorControl.CurrentHue
+    AttributeKey(0x300, 0x1): ValueRange(0, 254),  # ColorControl.CurrentSaturation
+    AttributeKey(0x102, 0x8): ValueRange(0, 100),  # WindowCovering.CurrentPositionLiftPercentage
+    AttributeKey(0x102, 0x9): ValueRange(0, 100),  # WindowCovering.CurrentPositionTiltPercentage
+    AttributeKey(0x202, 0x2): ValueRange(0, 100),  # FanControl.PercentSetting
+    AttributeKey(0x202, 0x3): ValueRange(0, 100),  # FanControl.PercentCurrent
+}
+
+
 class MetadataSource(NamedTuple):
     """Sibling attributes whose runtime VALUES provide a parameter's min/max/step — the device's own
     limit attributes (the ones we hide from the UI as metadata). Priority 1 in the resolver:
@@ -386,12 +400,9 @@ SENSITIVE_ATTRIBUTE_NAME_PREFIXES: tuple[str, ...] = ("Aliro",)
 # Commands that are everyday one-tap actions (-> user). Every other command on a non-system
 # cluster defaults to `setting` — advanced management (schedules, credentials, logs, calibration).
 EVERYDAY_COMMANDS: set[tuple[int, int]] = {
-    (0x300, 0x6),
-    (0x300, 0x7),  # ColorControl hue+sat / color
     (0x102, 0x0),
     (0x102, 0x1),
-    (0x102, 0x2),
-    (0x102, 0x5),  # WindowCovering up / down / stop / goToLift%
+    (0x102, 0x2),  # WindowCovering up / down / stop
     (0x101, 0x0),
     (0x101, 0x1),  # DoorLock Lock / Unlock  (credential/schedule cmds stay setting)
     (0x201, 0x0),  # Thermostat SetpointRaiseLower

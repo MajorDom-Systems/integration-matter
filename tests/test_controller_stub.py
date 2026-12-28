@@ -222,7 +222,8 @@ async def test_fetch_returns_the_read_device_and_reports_nothing(controller):
     assert read.main_parameter in read.parameters_dict
 
 
-async def test_identify_sends_identify_command(controller):
+@pytest.mark.parametrize(("chosen", "seconds"), [({}, 5), ({"seconds": 20}, 20)])
+async def test_identify_sends_identify_command(controller, chosen, seconds):
     from chip.clusters.Objects import Identify
 
     ctrl, _output = controller
@@ -230,11 +231,22 @@ async def test_identify_sends_identify_command(controller):
     async with ctrl.platform.device_repository(ctrl) as repo:
         device = await repo.get(physical_id=device_id, as_=MatterDevice)
 
-    await ctrl.identify(device)
+    await ctrl.identify(device, **chosen)
     # The on-off-light carries the Identify cluster (3) on its application endpoint.
     sent = [cmd for _n, _ep, cmd in ctrl._matter_client.sent_commands if isinstance(cmd, Identify.Commands.Identify)]
     assert sent, "identify should send an Identify command to the node's Identify cluster"
-    assert all(cmd.identifyTime == 5 for cmd in sent)  # 0 would stop it
+    assert all(cmd.identifyTime == seconds for cmd in sent)  # 0 would stop it
+
+
+async def test_identify_of_a_device_that_cannot_says_so(controller, monkeypatch):
+    ctrl, _output = controller
+    device_id = await _commission(ctrl)
+    async with ctrl.platform.device_repository(ctrl) as repo:
+        device = await repo.get(physical_id=device_id, as_=MatterDevice)
+    monkeypatch.setattr(type(ctrl._require_node(device)), "has_cluster", lambda *_: False)
+
+    with pytest.raises(InvalidCommandError, match="can't identify itself"):
+        await ctrl.identify(device)
 
 
 async def test_start_populates_discoveries_and_stop_clears(controller):

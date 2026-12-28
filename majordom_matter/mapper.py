@@ -26,6 +26,7 @@ from matter_server.common.helpers.util import parse_value
 
 from .matter_spec import (
     ATTRIBUTE_MIN_STEPS,
+    ATTRIBUTE_NAMES,
     ATTRIBUTE_RANGES,
     ATTRIBUTE_SCALE,
     ATTRIBUTE_UNITS,
@@ -586,7 +587,7 @@ class MatterMapper:
             params.append(
                 MatterParameter(
                     id=self.attribute_parameter_uuid(physical_id, endpoint_id, cluster_id, attribute_id),
-                    name=name,
+                    name=ATTRIBUTE_NAMES.get(key, name),
                     data_type=data_type,
                     visibility=visibility,
                     min_value=min_value,

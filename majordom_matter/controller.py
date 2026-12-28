@@ -22,6 +22,7 @@ from chip.clusters.Objects import (
     ThreadNetworkDiagnostics,
     WiFiNetworkDiagnostics,
 )
+from chip.tlv import uint
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
@@ -621,7 +622,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._commissioned = {id: node_id for id, node_id in self._commissioned.items() if node_id != device.node_id}
 
     async def identify(self, device: MatterDevice):
-        command = Identify.Commands.Identify()
+        command = Identify.Commands.Identify(identifyTime=uint(5))  # seconds; 0, the default, stops it
         node = self._require_node(device)
         with _server_call("the identification"):
             for endpoint_id in node.endpoints:

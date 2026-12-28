@@ -555,6 +555,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
         self._read_parameters(state, node)
+        await self._replace_unusable_main_parameter(device, state)
         return state
 
     def _read_parameters(self, state: MatterDeviceState, node: MatterNode):
@@ -609,6 +610,19 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 str(f.id): arguments[f.name] for f in main_parameter.fields or () if f.name in arguments
             }
         state.parameters = parameters
+
+    async def _replace_unusable_main_parameter(self, device: MatterDevice, state: MatterDeviceState):
+        """The Hub keeps a paired device's main parameter as long as it exists, also once a newer mapping hides it
+        (OnOff.Toggle), and a tap then does nothing. One that still works stays: it may be the user's choice."""
+        if None in (device.main_parameter, state.main_parameter):
+            return
+        if state.can_set_main_parameter(device.main_parameter):
+            return
+        async with self.platform.device_repository(self) as device_repository:
+            stored = await device_repository.get(physical_id=device.physical_id, as_=MatterDevice)
+            if stored is not None:
+                stored.main_parameter = state.main_parameter
+                await device_repository.save(stored)
 
     async def send_command(self, command: DeviceCommand, device: MatterDevice, parameter: MatterParameter):
         try:

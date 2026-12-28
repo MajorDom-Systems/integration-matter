@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -28,6 +29,14 @@ from majordom_matter.client import MatterClient
 matter_server_url = os.environ.get("MATTER_SERVER_URL", "ws://localhost:5580")  # the base URL: /ws, /ble
 
 BIN_DIR = Path(__file__).parent / "mvd"
+
+
+@pytest.fixture(autouse=True)
+def no_picture_lookup(monkeypatch):
+    """No test asks the real sites for pictures."""
+    monkeypatch.setattr("majordom_matter.pictures.find_picture", AsyncMock(return_value=None))
+
+
 _MVD_LIVENESS_CHECK_S = 0.3
 
 

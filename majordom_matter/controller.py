@@ -80,6 +80,7 @@ from .model import (
     MatterParameterState,
     MatterParameterTypeEnum,
 )
+from .pictures import Pictures
 
 
 @contextlib.contextmanager
@@ -223,6 +224,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         self._commissioned_at: dict[int, float] = {}  # by node id: loop time, see _NEW_NODE_SETTLE
         self._subscribed: dict[UUID, MatterClient] = {}  # the client each device's callbacks are on
         self._matter_client_session = ClientSession()
+        self._pictures = Pictures(self.platform.documents_folder(self) / "pictures.json")
         listener = await self._connect()
         self._background_tasks.append(listener)  # stop() ends it also after a start that fails below
         self._background_tasks.append(asyncio.create_task(self._matter_discovery_loop()))
@@ -309,7 +311,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=node.device_info.vendorName or str(node.device_info.vendorID),
             device_category=self._category(node),
             device_icon=None,
-            product=_node_product(node),
+            product=self._with_picture(_node_product(node)),
         )
 
     async def stop(self):
@@ -556,7 +558,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         draft.transport = self._node_transport(node) or draft.transport
         # Manufacturer-provided, read-only description (BasicInformation product label).
         draft.description = getattr(node.device_info, "productLabel", None) or None
-        draft.product = _node_product(node)
+        draft.product = self._with_picture(_node_product(node))
         draft.integration_data.node_id = node.node_id
         if self._majordom_descoveries.pop(discovery.id, None) is not None and discovery.id != self._by_code_id:
             await self.output.controller_did_lose_discovery(self, discovery.id)
@@ -642,10 +644,29 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         if not node.available:
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
-        state.product = _node_product(node)  # devices paired before it was known get it too
+        state.product = self._with_picture(_node_product(node))  # devices paired before it was known get it too
         self._read_parameters(state, node)
         await self._replace_unusable_main_parameter(device, state)
         return state
+
+    def _with_picture(self, product: ProductIdentity) -> ProductIdentity:
+        """As far as it is known by now: nothing waits for a lookup, what it finds is told once it is there."""
+        if self._pictures.is_due(product):
+            self._spawn(self._look_up_picture(product))
+        return self._pictures.add_to(product)
+
+    async def _look_up_picture(self, product: ProductIdentity):
+        await self._pictures.look_up(product)
+        for discovery in list(self._majordom_descoveries.values()):
+            if discovery.product and (pictured := self._pictures.add_to(discovery.product)) != discovery.product:
+                discovery = discovery.model_copy(update={"product": pictured})
+                self._majordom_descoveries[discovery.id] = discovery
+                await self.output.controller_did_update_discovery(self, discovery)
+        async with self.platform.device_repository(self) as device_repository:
+            for device in await device_repository.get_all(as_=MatterDevice):
+                if device.product and (pictured := self._pictures.add_to(device.product)) != device.product:
+                    device.product = pictured
+                    await device_repository.save(device)
 
     async def _correct_transport(self, device: MatterDevice, node: MatterNode):
         """The Hub keeps what a fetch reads, not how the device is reached: Matter saves that itself, for a device
@@ -912,7 +933,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             device_manufacturer=self._vendor(vendor_id) if vendor_id is not None else None,
             device_category=CATEGORIES.get(device_type) if device_type is not None else None,
             device_icon=None,
-            product=_product(vendor_id, advertisement.product_id),
+            product=self._with_picture(_product(vendor_id, advertisement.product_id)),
         )
 
     def _generic_name(self, advertisement: _Advertisement) -> str:
@@ -1294,7 +1315,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
 
 def _product(vendor_id: int | None, product_id: int | None, **fields: str | None) -> ProductIdentity:
-    """Ids in decimal, as the DCL (the Hub finds the picture through it) keys its models."""
+    """Ids in decimal, as the DCL (the picture is found through it) keys its models."""
     return ProductIdentity(
         namespace="matter",
         vendor_id=str(vendor_id) if vendor_id else None,

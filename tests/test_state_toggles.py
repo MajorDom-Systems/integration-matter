@@ -435,6 +435,37 @@ async def test_an_off_only_device_can_be_switched_off_but_has_no_tap(monkeypatch
         await controller.stop()
 
 
+async def _refetch_with_main(controller: MatterController, device: MatterDevice, main_parameter) -> MatterDevice:
+    """What the repository holds after a fetch of a device paired with `main_parameter` as its main one."""
+    device.main_parameter = main_parameter.id
+    async with controller.platform.device_repository(controller) as repo:
+        await repo.save(device)
+    await controller.fetch(device)
+    async with controller.platform.device_repository(controller) as repo:
+        stored = await repo.get(physical_id=device.physical_id, as_=MatterDevice)
+    assert stored is not None
+    return stored
+
+
+async def test_a_fetch_replaces_a_main_parameter_that_got_hidden(monkeypatch):
+    controller, _fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
+    try:
+        [toggle] = _commands(state, OnOff.id, 0x02)  # the main parameter of lamps paired before OnOff became it
+        assert (await _refetch_with_main(controller, device, toggle)).main_parameter == _main(state).id
+    finally:
+        await controller.stop()
+
+
+async def test_a_fetch_keeps_a_main_parameter_that_still_works(monkeypatch):
+    controller, _fake, device, state = await _pair(monkeypatch, _node_with(WindowCovering.id, {0x8: 0}, [0, 1, 2]))
+    try:
+        [stop] = _commands(state, WindowCovering.id, 0x02)
+        assert stop.id != _main(state).id
+        assert (await _refetch_with_main(controller, device, stop)).main_parameter == stop.id
+    finally:
+        await controller.stop()
+
+
 async def test_level_is_a_control_written_through_move_to_level_with_on_off(monkeypatch):
     controller, fake, device, state = await _pair(monkeypatch, load_on_off_light_node())
     try:

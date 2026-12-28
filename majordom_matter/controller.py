@@ -3,13 +3,25 @@ import base64
 import contextlib
 import inspect
 import logging
+import math
+from collections import Counter
 from collections.abc import Coroutine, Generator
+from dataclasses import dataclass, field
 from typing import Any, override
 from uuid import UUID
 
 from aiohttp import ClientError, ClientSession
 from chip.clusters.ClusterObjects import ClusterAttributeDescriptor, ClusterCommand
-from chip.clusters.Objects import ClosureControl, Identify, OperationalCredentials, OperationalState
+from chip.clusters.Objects import (
+    ClosureControl,
+    EthernetNetworkDiagnostics,
+    Identify,
+    NetworkCommissioning,
+    OperationalCredentials,
+    OperationalState,
+    ThreadNetworkDiagnostics,
+    WiFiNetworkDiagnostics,
+)
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
@@ -31,6 +43,7 @@ from majordom_integration_sdk.schemas.device import CredentialsType, Discovery, 
 from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterRole, ParameterVisibility
 from matter_server.client.exceptions import InvalidState, NotConnected, TransportError
+from matter_server.client.models.device_types import ALL_TYPES
 from matter_server.client.models.node import MatterNode
 from matter_server.common.errors import NodeNotExists, NodeNotReady, NodeNotResolving, SDKStackError, UnknownError
 from matter_server.common.models import CommissionableNodeData, EventType, MatterNodeData
@@ -80,6 +93,40 @@ _DAC_REQUEST = OperationalCredentials.Commands.CertificateChainRequest(
 )
 _DAC_RETRY_DELAY = 1.0
 
+# the network a node is on, by the interface its Network Commissioning cluster has; else by its diagnostics cluster
+_TRANSPORT_BY_FEATURE = {
+    NetworkCommissioning.Bitmaps.Feature.kThreadNetworkInterface: "THREAD",
+    NetworkCommissioning.Bitmaps.Feature.kWiFiNetworkInterface: "WIFI",
+    NetworkCommissioning.Bitmaps.Feature.kEthernetNetworkInterface: "ETHERNET",
+}
+_TRANSPORT_BY_DIAGNOSTICS = {
+    ThreadNetworkDiagnostics.id: "THREAD",
+    WiFiNetworkDiagnostics.id: "WIFI",
+    EthernetNetworkDiagnostics.id: "ETHERNET",
+}
+
+
+@dataclass
+class _Advertisement:
+    """A commissionable device as heard over mDNS (listed by matterjs-server) and Bluetooth: one discovery."""
+
+    vendor_id: int | None
+    discriminator: int | None
+    mdns: CommissionableNodeData | None = None
+    mdns_heard_at: float = -math.inf
+    ble_name: str | None = None
+    ble_addresses: set[str] = field(default_factory=set)
+    ble_heard_at: float = -math.inf  # when its last address went silent
+
+    @property
+    def name(self) -> str | None:
+        mdns_name = self.mdns.device_name if self.mdns else None
+        return mdns_name or self.ble_name
+
+    @property
+    def device_type(self) -> int | None:
+        return self.mdns.device_type if self.mdns else None
+
 
 class MatterController(AbstractController[MatterDevice, MatterParameter, NoSettings, MatterDeviceState]):
     """Bridges the Hub to Matter devices through a Matter controller server (matterjs-server).
@@ -113,6 +160,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
     # matterjs-server shows a fresh node available before its first subscription is up, and removes a node without
     # one locally only, leaving the device holding our fabric. Measured to subscription: Thread 1.6-1.8 s, IP < 0.1 s
     _NEW_NODE_SETTLE = 3.0
+    # unheard this long, a commissionable device is gone: a listing misses one now and then, a BLE address rotates
+    _ADVERTISEMENT_GONE_AFTER = 30.0
     # an outage is over only once a reconnect held this long, so drops in a row add up: a matterjs-server that sends its
     # node list and drops every time is reported
     _STABLE_CONNECTION = STABLE_RUN
@@ -169,7 +218,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
         # BLE discovery for commissionable devices not yet on any IP network (the mDNS-based
         # discovery loop above can't see them). None without the router (no Bluetooth on this hub).
-        self._ble_addresses: dict[UUID, set[str]] = {}  # discovery_id -> live BLE addresses
+        self._advertisements: dict[UUID, _Advertisement] = {}  # by discovery id
+        self._commissioned: dict[UUID, int] = {}  # node id by discovery id: not offered while it still advertises
+        self._vendor_names: dict[int, str | None] = {}  # None: unknown to matterjs-server
+        self._offering = asyncio.Lock()
         self._ble_cancel = None
         if self.peripherals.endpoint("matter").params.get("adapter"):
             # matterjs-server holds an adapter of its own and scans inside commission_with_code; it can't list
@@ -231,7 +283,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             integration=NonEmptyStr(self.key),
             expected_credentials_options=[CredentialsType.none],
             expiration=None,
-            transport=NonEmptyStr("IP"),
+            transport=NonEmptyStr(self._node_transport(node) or "IP"),
             device_name=NonEmptyStr(node.device_info.productName or "Unknown"),
             device_manufacturer=node.device_info.vendorName or str(node.device_info.vendorID),
             device_category=None,
@@ -457,6 +509,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         with _server_call("the pairing"):
             commissioned = await self._commission_discovery(discovery, credentials)
         self._commissioned_at[commissioned.node_id] = asyncio.get_running_loop().time()
+        if discovery.id in self._advertisements:  # matterjs-server may still list it a while
+            self._commissioned[discovery.id] = commissioned.node_id
         node = client.get_node(commissioned.node_id)
         try:
             return await self._fill_draft(discovery, draft, node)
@@ -477,10 +531,12 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         draft.physical_id = physical_id
         await self.check_device_id(physical_id, draft)
         draft.available = node.available
+        draft.transport = self._node_transport(node) or draft.transport
         # Manufacturer-provided, read-only description (BasicInformation product label).
         draft.description = getattr(node.device_info, "productLabel", None) or None
         draft.integration_data.node_id = node.node_id
-        self._majordom_descoveries.pop(discovery.id, None)
+        if self._majordom_descoveries.pop(discovery.id, None) is not None and discovery.id != self._by_code_id:
+            await self.output.controller_did_lose_discovery(self, discovery.id)
         # Not offered while the Hub saves the device (it fetches it then): one it never saves is offered as it is
         if self._matter_client is not None:
             self._cancel_unsaved_pairing(node.node_id)
@@ -506,7 +562,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
         # matterjs-server may run without a Bluetooth adapter; then a non-network_only commission fails
         # with "Bluetooth commissioning is not available", so only BLE discoveries may use BLE.
-        network_only = discovery.transport != "BLE"
+        # A device heard over Bluetooth too (through the router lent to matterjs-server) is found over either: its
+        # network record may outlive its time on the network.
+        heard = self._advertisements.get(discovery.id)
+        network_only = discovery.transport != "BLE" and not (heard is not None and heard.ble_addresses)
 
         # Compare by value (==), not identity (is): `credentials.type` can arrive through a
         # schema layer that resolved CredentialsType via a different import path, yielding a
@@ -537,6 +596,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 await client.remove_node(device.node_id)
         self._subscribed.pop(device.physical_id, None)
         self._node_availability.pop(device.physical_id, None)
+        self._commissioned = {id: node_id for id, node_id in self._commissioned.items() if node_id != device.node_id}
 
     async def identify(self, device: MatterDevice):
         command = Identify.Commands.Identify()
@@ -548,14 +608,44 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
     async def fetch(self, device: MatterDevice) -> MatterDeviceState | None:
         self._cancel_unsaved_pairing(device.node_id)
-        self._majordom_descoveries.pop(self._fabric_discovery_id(device.node_id), None)
+        fabric_id = self._fabric_discovery_id(device.node_id)
+        if self._majordom_descoveries.pop(fabric_id, None) is not None:
+            await self.output.controller_did_lose_discovery(self, fabric_id)
         node = self._require_node(device)
         self._subscription(device.physical_id, node)
+        await self._correct_transport(device, node)
         if not node.available:
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
         self._read_parameters(state, node)
         return state
+
+    async def _correct_transport(self, device: MatterDevice, node: MatterNode):
+        """The Hub keeps what a fetch reads, not how the device is reached: Matter saves that itself, for a device
+        paired before it was read from the node."""
+        if (transport := self._node_transport(node)) is None or transport == device.transport:
+            return
+        device.transport = transport
+        async with self.platform.device_repository(self) as device_repository:
+            if (stored := await device_repository.get(physical_id=device.physical_id, as_=MatterDevice)) is not None:
+                stored.transport = transport
+                await device_repository.save(stored)
+
+    @staticmethod
+    def _node_transport(node: MatterNode) -> str | None:
+        """The network the node is on: the interface of its Network Commissioning cluster, the connected one where it
+        has several; else the one its network diagnostics are of. None for a node that tells neither."""
+        cluster = NetworkCommissioning
+        interfaces: list[tuple[str, bool]] = []
+        for endpoint_id in node.endpoints:
+            features = node.get_attribute_value(endpoint_id, cluster.id, cluster.Attributes.FeatureMap.attribute_id)
+            transport = next((t for feature, t in _TRANSPORT_BY_FEATURE.items() if (features or 0) & feature), None)
+            if transport is not None:
+                networks = node.get_attribute_value(endpoint_id, cluster.id, cluster.Attributes.Networks.attribute_id)
+                interfaces.append((transport, any(getattr(network, "connected", False) for network in networks or ())))
+        if interfaces:
+            return next((transport for transport, is_connected in interfaces if is_connected), interfaces[0][0])
+        return next((t for cluster_id, t in _TRANSPORT_BY_DIAGNOSTICS.items() if node.has_cluster(cluster_id)), None)
 
     def _read_parameters(self, state: MatterDeviceState, node: MatterNode):
         """Maps the node's clusters into the parameters of ``state``, with their current values, and picks its main
@@ -695,8 +785,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 with _server_call("the discovery"):
                     nodes: list[CommissionableNodeData] = await client.discover_commissionable_nodes()
                 is_away = False
+                heard_at = asyncio.get_running_loop().time()
                 for node in nodes:
-                    await self._async_matter_did_discover(node)
+                    self._heard_over_mdns(node, heard_at)
+                await self._offer_advertisements()
             except self._CONNECTION_ERRORS as e:
                 if not is_away:
                     logging.warning(f"[{self.name}] discovery waits for matterjs-server: {e!r}")
@@ -705,26 +797,105 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                 logging.error(f"[{self.name}] discovery error: {e}")
             await asyncio.sleep(interval)
 
-    async def _async_matter_did_discover(self, node: CommissionableNodeData):
-        discovery_id = self._mapper.discovery_uuid(
-            node.instance_name
-            or f"{node.vendor_id}_{node.product_id}_{node.addresses[0] if node.addresses else 'unknown'}"
+    def _heard_over_mdns(self, node: CommissionableNodeData, heard_at: float):
+        match node.long_discriminator, node.vendor_id, node.product_id:
+            case int(discriminator), int(vendor_id), int(product_id):  # as over Bluetooth: one device, one discovery
+                discovery_id = self._commissionable_id(discriminator, vendor_id, product_id)
+            case _:
+                address = node.addresses[0] if node.addresses else "unknown"
+                discovery_id = self._mapper.discovery_uuid(
+                    node.instance_name or f"{node.vendor_id}_{node.product_id}_{address}"
+                )
+        advertisement = self._advertisements.setdefault(
+            discovery_id, _Advertisement(node.vendor_id, node.long_discriminator)
         )
-        discovery = Discovery(
+        advertisement.mdns, advertisement.mdns_heard_at = node, heard_at
+
+    async def _offer_advertisements(self):
+        """Brings the discoveries of commissionable devices in line with what is heard of them: each offered until it
+        is commissioned or no longer heard, and reported when that changes."""
+        async with self._offering:
+            now = asyncio.get_running_loop().time()
+            gone = [id for id, advertisement in self._advertisements.items() if not self._is_heard(advertisement, now)]
+            for discovery_id in gone:
+                del self._advertisements[discovery_id]
+                self._commissioned.pop(discovery_id, None)
+            for discovery_id in [*gone, *self._commissioned]:
+                if self._majordom_descoveries.pop(discovery_id, None) is not None:
+                    await self.output.controller_did_lose_discovery(self, discovery_id)
+
+            offered = {id: a for id, a in self._advertisements.items() if id not in self._commissioned}
+            await self._look_up_vendors({a.vendor_id for a in offered.values() if a.vendor_id is not None})
+            names = {id: a.name or self._generic_name(a) for id, a in offered.items()}
+            twins = Counter(names.values())
+            for discovery_id, advertisement in offered.items():
+                name = names[discovery_id]
+                if twins[name] > 1 and advertisement.discriminator is not None:
+                    name = f"{name} ({advertisement.discriminator})"
+                discovery = self._advertised_discovery(discovery_id, advertisement, name, now)
+                if (known := self._majordom_descoveries.get(discovery_id)) == discovery:
+                    continue
+                self._majordom_descoveries[discovery_id] = discovery
+                if known is None:
+                    await self.output.controller_did_receive_discovery(self, discovery)
+                else:
+                    await self.output.controller_did_update_discovery(self, discovery)
+
+    def _is_heard(self, advertisement: _Advertisement, now: float) -> bool:
+        last_heard = max(advertisement.mdns_heard_at, advertisement.ble_heard_at)
+        return bool(advertisement.ble_addresses) or now - last_heard <= self._ADVERTISEMENT_GONE_AFTER
+
+    def _advertised_discovery(
+        self, discovery_id: UUID, advertisement: _Advertisement, name: str, now: float
+    ) -> Discovery:
+        """On the network while listed there, else over Bluetooth."""
+        is_listed = now - advertisement.mdns_heard_at <= self._ADVERTISEMENT_GONE_AFTER
+        if (mdns := advertisement.mdns) is not None and is_listed:
+            options = self._mapper.define_credentials_options(
+                mdns.commissioning_mode, mdns.pairing_hint, mdns.pairing_instruction, bool(mdns.addresses)
+            )
+            transport = "IP" if mdns.addresses else "BLE"
+        else:
+            # A commissionable device accepts its manual pairing code (or QR). pair_device's BLE
+            # branch feeds the code to commission_with_code, which does its own BLE scan by discriminator.
+            options = [CredentialsType.code.with_mask("DDDD-DDD-DDDD"), CredentialsType.qr]
+            transport = "BLE"
+        vendor_id, device_type = advertisement.vendor_id, advertisement.device_type
+        return Discovery(
             id=discovery_id,
             integration=NonEmptyStr(self.key),
-            expected_credentials_options=self._mapper.define_credentials_options(
-                node.commissioning_mode, node.pairing_hint, node.pairing_instruction, bool(node.addresses)
-            ),
+            expected_credentials_options=options,
             expiration=None,
-            transport=NonEmptyStr("IP" if node.addresses else "BLE"),
-            device_name=NonEmptyStr(node.device_name or node.instance_name or "Unknown"),
-            device_manufacturer=f"Vendor {node.vendor_id}" if node.vendor_id else None,
-            device_category=str(node.device_type),
+            transport=NonEmptyStr(transport),
+            device_name=NonEmptyStr(name),
+            device_manufacturer=self._vendor(vendor_id) if vendor_id is not None else None,
+            device_category=str(device_type) if device_type is not None else None,
             device_icon=None,
         )
-        self._majordom_descoveries[discovery_id] = discovery
-        await self.output.controller_did_receive_discovery(self, discovery)
+
+    def _generic_name(self, advertisement: _Advertisement) -> str:
+        """For a device advertising no name: its vendor's and its device type's, as far as they are known."""
+        device_type = ALL_TYPES.get(advertisement.device_type) if advertisement.device_type is not None else None
+        kind = device_type.__doc__.rstrip(".") if device_type and device_type.__doc__ else "Matter device"
+        return f"{self._vendor(advertisement.vendor_id)} {kind}" if advertisement.vendor_id is not None else kind
+
+    def _vendor(self, vendor_id: int) -> str:
+        return self._vendor_names.get(vendor_id) or f"Vendor {vendor_id}"
+
+    async def _look_up_vendors(self, vendor_ids: set[int]):
+        """Names the vendors not looked up yet, from matterjs-server's copy of the CSA's ledger."""
+        if not (unknown := vendor_ids - self._vendor_names.keys()):
+            return
+        try:
+            with _server_call("the vendor names' lookup"):
+                names = await self._require_matter_client().get_vendor_names(sorted(unknown))
+        except self._CONNECTION_ERRORS as e:  # looked up at the next offer
+            logging.debug(f"[{self.name}] vendor names wait for matterjs-server: {e!r}")
+            return
+        except Exception as e:
+            logging.warning(f"[{self.name}] matterjs-server refused the vendor names: {e!r}")
+            names = {}
+        self._vendor_names.update({vendor_id: names.get(vendor_id) for vendor_id in unknown})
 
     # -------------------------------------------------------------------------
     # Device -> Hub: commissioning by code — matterjs-server holds an adapter of its own
@@ -766,33 +937,24 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         # Intentionally keep the discovery. Commissionable devices rotate their BLE address while the
         # window is open (~minutes), so the scanner's short not-seen eviction (~11s) fires constantly
         # even while the device is very much present — dropping the discovery here would race
-        # commissioning. pair_device removes it on success; stop() clears the rest.
-        return
+        # commissioning. It goes once no address of it was heard for _ADVERTISEMENT_GONE_AFTER.
+        for advertisement in self._advertisements.values():
+            if info.device.address in advertisement.ble_addresses:
+                advertisement.ble_addresses.discard(info.device.address)
+                if not advertisement.ble_addresses:
+                    advertisement.ble_heard_at = asyncio.get_running_loop().time()
 
     async def _matter_did_discover_ble(self, info: BLEDiscoveryInfo):
         parsed = self._parse_commissionable_ble(info)
         if not parsed:
             return
         discriminator, vendor_id, product_id = parsed
-        discovery_id = self._ble_discovery_id(discriminator, vendor_id, product_id)
-        self._ble_addresses.setdefault(discovery_id, set()).add(info.device.address)
-        if discovery_id in self._majordom_descoveries:
-            return  # already advertised; the device keeps beaconing while its window is open
-        discovery = Discovery(
-            id=discovery_id,
-            integration=NonEmptyStr(self.key),
-            # A commissionable device accepts its manual pairing code (or QR). pair_device's BLE
-            # branch feeds the code to commission_with_code, which does its own BLE scan by discriminator.
-            expected_credentials_options=[CredentialsType.code.with_mask("DDDD-DDD-DDDD"), CredentialsType.qr],
-            expiration=None,
-            transport=NonEmptyStr("BLE"),
-            device_name=NonEmptyStr(info.advertisement.local_name or f"Matter {vendor_id:04x}:{product_id:04x}"),
-            device_manufacturer=f"Vendor {vendor_id}",
-            device_category=None,
-            device_icon=None,
+        advertisement = self._advertisements.setdefault(
+            self._commissionable_id(discriminator, vendor_id, product_id), _Advertisement(vendor_id, discriminator)
         )
-        self._majordom_descoveries[discovery_id] = discovery
-        await self.output.controller_did_receive_discovery(self, discovery)
+        advertisement.ble_addresses.add(info.device.address)
+        advertisement.ble_name = info.advertisement.local_name or advertisement.ble_name
+        await self._offer_advertisements()
 
     @staticmethod
     def _parse_commissionable_ble(info: BLEDiscoveryInfo) -> tuple[int, int, int] | None:
@@ -809,7 +971,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         product_id = data[5] | (data[6] << 8)
         return discriminator, vendor_id, product_id
 
-    def _ble_discovery_id(self, discriminator: int, vendor_id: int, product_id: int) -> UUID:
+    def _commissionable_id(self, discriminator: int, vendor_id: int, product_id: int) -> UUID:
         # Stable across the device's (possibly changing) BLE address and across mDNS re-discovery
         # after it joins Thread — keyed on the commissioning identity, not the transport address.
         return self._mapper.discovery_uuid(f"ble_{vendor_id:04x}_{product_id:04x}_{discriminator:03x}")

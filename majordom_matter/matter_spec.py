@@ -276,9 +276,17 @@ ATTRIBUTE_UNITS: dict[AttributeKey, ParameterUnit] = {
     AttributeKey(0x402, 0x3): ParameterUnit.celsius,  # TemperatureMeasurement.Tolerance
 }
 
+# Matter's names that say too little on a screen, where the app shows them as they are.
+ATTRIBUTE_NAMES: dict[AttributeKey, str] = {
+    AttributeKey(0x54, 0x1): "RunMode",  # RvcRunMode.CurrentMode
+    AttributeKey(0x55, 0x1): "CleanMode",  # RvcCleanMode.CurrentMode
+    AttributeKey(0x2F, 0xC): "BatteryLevel",  # PowerSource.BatPercentRemaining
+}
+
 # Multiplier applied to a raw attribute value to convert it into ATTRIBUTE_UNITS' base unit
 # (e.g. Matter reports power in mW; watt is the base unit, so scale = 0.001).
 ATTRIBUTE_SCALE: dict[AttributeKey, float] = {
+    AttributeKey(0x2F, 0xC): 0.5,  # PowerSource.BatPercentRemaining: half percent -> percent
     AttributeKey(0x90, 0x8): 0.001,  # ElectricalPowerMeasurement.ActivePower: mW -> W
     AttributeKey(0x90, 0x4): 0.001,  # ElectricalPowerMeasurement.Voltage: mV -> V
     AttributeKey(0x90, 0x5): 0.001,  # ElectricalPowerMeasurement.ActiveCurrent: mA -> A
@@ -357,6 +365,7 @@ ATTRIBUTE_MIN_STEPS: dict[AttributeKey, int | float] = {
 ATTRIBUTE_RANGES: dict[AttributeKey, ValueRange] = {
     AttributeKey(0x300, 0x0): ValueRange(0, 254),  # ColorControl.CurrentHue
     AttributeKey(0x300, 0x1): ValueRange(0, 254),  # ColorControl.CurrentSaturation
+    AttributeKey(0x02F, 0xC): ValueRange(0, 200),  # PowerSource.BatPercentRemaining
     AttributeKey(0x102, 0x8): ValueRange(0, 100),  # WindowCovering.CurrentPositionLiftPercentage
     AttributeKey(0x102, 0x9): ValueRange(0, 100),  # WindowCovering.CurrentPositionTiltPercentage
     AttributeKey(0x202, 0x2): ValueRange(0, 100),  # FanControl.PercentSetting
@@ -478,9 +487,7 @@ USER_READINGS: set[AttributeKey] = {
     AttributeKey(0x102, 0x08),  # WindowCovering.CurrentPositionLiftPercentage
     AttributeKey(0x102, 0x09),  # WindowCovering.CurrentPositionTiltPercentage
     AttributeKey(0x02F, 0x0C),  # PowerSource.BatPercentRemaining
-    AttributeKey(0x02F, 0x0E),  # PowerSource.BatChargeLevel
     AttributeKey(0x060, 0x04),  # OperationalState.OperationalState
-    AttributeKey(0x061, 0x04),  # RvcOperationalState.OperationalState
     AttributeKey(0x05C, 0x00),  # SmokeCoAlarm.ExpressedState
     AttributeKey(0x05C, 0x01),  # SmokeCoAlarm.SmokeState
     AttributeKey(0x05C, 0x02),  # SmokeCoAlarm.COState
@@ -490,6 +497,13 @@ USER_READINGS: set[AttributeKey] = {
     AttributeKey(0x090, 0x05),  # ElectricalPowerMeasurement.ActiveCurrent
     AttributeKey(0x090, 0x08),  # ElectricalPowerMeasurement.ActivePower
     AttributeKey(0x091, 0x01),  # ElectricalEnergyMeasurement.CumulativeEnergyImported
+}
+
+# Readings of what goes on inside a device: behind the gear, whatever the harvest says.
+DIAGNOSTIC_READINGS: set[AttributeKey] = {
+    AttributeKey(0x02F, 0x0E),  # PowerSource.BatChargeLevel (ok / warning / critical, beside the percentage)
+    AttributeKey(0x061, 0x01),  # RvcOperationalState.CurrentPhase
+    AttributeKey(0x061, 0x04),  # RvcOperationalState.OperationalState: RvcRunMode is the state one sets
 }
 
 # Attribute-name prefixes that carry security material and must never be shown to the user
@@ -576,7 +590,6 @@ WRITE_COMMANDS: dict[AttributeKey, WriteCommand] = {
         {0: 0x00, 100: 0x01}, command_id=0x05, field="liftPercent100thsValue"
     ),
     AttributeKey(0x506, 0x0): WriteCommand({0: 0x00, 1: 0x01}),  # MediaPlayback.CurrentState Playing→Play, Paused→Pause
-    AttributeKey(0x061, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # RvcOperationalState Running→Resume, Paused→Pause
     AttributeKey(0x060, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # OperationalState Running→Resume, Paused→Pause
     AttributeKey(0x102, 0x9): WriteCommand(  # WindowCovering.TiltPercentage GoToTiltPercentage
         command_id=0x08, field="tiltPercent100thsValue"
@@ -647,12 +660,7 @@ MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
     # OperationalState pauses/resumes a running cycle and never Starts one from idle (an oven or a
     # microwave must not start in one tap); without Pause/Resume there's no main parameter.
     0x00000060: MainParameterSpec(0x00000004, {1, 2}, is_attribute=True),  # OperationalState Running↔Paused
-    0x00000061: MainParameterSpec(
-        0x00000004,
-        {1, 2},
-        is_attribute=True,
-        fallback=MainParameterSpec(0x00000003, None),  # RVCOperationalState.Resume
-    ),  # RvcOperationalState Running↔Paused
+    0x00000061: MainParameterSpec(0x00000003, None),  # RvcOperationalState.Resume
     # Unverified: OperationalState.Start wins on a Microwave Oven anyway; to verify on real devices.
     # 0x0000005F: MainParameterSpec(0x00000001, {"timeToAdd": 30}),  # MicrowaveOvenControl.AddMoreTime
     0x00000050: MainParameterSpec(0x00000003, None, is_attribute=True),  # ModeSelect.CurrentMode, through its modes
@@ -705,6 +713,8 @@ def _our_attribute_ux() -> dict[AttributeKey, UxSpec]:
     out: dict[AttributeKey, UxSpec] = {}
     for key in USER_READINGS:
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.sensor)
+    for key in DIAGNOSTIC_READINGS:
+        out[key] = UxSpec(ParameterVisibility.setting, ParameterRole.sensor)
     for key in EVERYDAY_CONTROL_ATTRIBUTES | COMMAND_WRITTEN_ATTRIBUTES:
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.control)
     return out

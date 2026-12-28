@@ -26,6 +26,7 @@ from chip.clusters.Objects import (
     ModeSelect,
     OnOff,
     OperationalState,
+    PowerSource,
     RvcCleanMode,
     RvcOperationalState,
     RvcRunMode,
@@ -184,30 +185,6 @@ TOGGLES = [
     (MediaPlayback, MediaPlayback.Attributes.CurrentState, [0, 1, 2], {0, 1}, 0, MediaPlayback.Commands.Pause()),
     (MediaPlayback, MediaPlayback.Attributes.CurrentState, [0, 1, 2], {0, 1}, 1, MediaPlayback.Commands.Play()),
     (MediaPlayback, MediaPlayback.Attributes.CurrentState, [0, 1, 2], {0, 1}, 2, MediaPlayback.Commands.Play()),
-    (
-        RvcOperationalState,
-        RvcOperationalState.Attributes.OperationalState,
-        [0, 3],
-        {1, 2},
-        1,
-        RvcOperationalState.Commands.Pause(),
-    ),
-    (
-        RvcOperationalState,
-        RvcOperationalState.Attributes.OperationalState,
-        [0, 3],
-        {1, 2},
-        2,
-        RvcOperationalState.Commands.Resume(),
-    ),
-    (
-        RvcOperationalState,
-        RvcOperationalState.Attributes.OperationalState,
-        [0, 3],
-        {1, 2},
-        0x42,
-        RvcOperationalState.Commands.Resume(),
-    ),
     (
         OperationalState,
         OperationalState.Attributes.OperationalState,
@@ -643,7 +620,7 @@ async def test_vacuum_run_mode_is_the_main_parameter_and_starts_a_clean_from_idl
         await controller.stop()
 
 
-async def test_vacuum_without_tagged_run_modes_pauses_and_resumes(monkeypatch):
+async def test_vacuum_without_tagged_run_modes_resumes(monkeypatch):
     modes = [_mode("Idle", 0), _mode("Cleaning", 1)]  # untagged: which one cleans is unknown
     node = _node_with(
         RvcRunMode.id, {_SUPPORTED: modes, _RUN_MODE: 0}, [0x00], also={RvcOperationalState.id: _PAUSE_RESUME}
@@ -651,8 +628,31 @@ async def test_vacuum_without_tagged_run_modes_pauses_and_resumes(monkeypatch):
     controller, _fake, _device, state = await _pair(monkeypatch, node)
     try:
         main = _main(state)
-        assert main.id == _attribute(state, RvcOperationalState.id, 0x04).id
+        assert main.id == _commands(state, RvcOperationalState.id, 0x03)[0].id
         assert _attribute(state, RvcRunMode.id, _RUN_MODE).valid_values == {0: "Idle", 1: "Cleaning"}
+    finally:
+        await controller.stop()
+
+
+async def test_a_vacuums_inner_state_is_not_on_its_screen(monkeypatch):
+    battery = ({0x0C: 200, 0x0E: 0}, [])
+    node = _node_with(
+        RvcRunMode.id,
+        {_SUPPORTED: _RUN_MODES, _RUN_MODE: 1},
+        [0x00],
+        also={RvcOperationalState.id: _PAUSE_RESUME, PowerSource.id: battery},
+    )
+    controller, _fake, _device, state = await _pair(monkeypatch, node)
+    try:
+        operational_state = _attribute(state, RvcOperationalState.id, 0x04)
+        assert (operational_state.role, operational_state.visibility) == (
+            ParameterRole.sensor,
+            ParameterVisibility.setting,
+        )
+        level = _attribute(state, PowerSource.id, 0x0C)  # sent in half percent
+        assert (level.name, level.value, level.min_value, level.max_value) == ("BatteryLevel", 100, 0, 100)
+        assert _attribute(state, PowerSource.id, 0x0E).visibility is ParameterVisibility.setting
+        assert _attribute(state, RvcRunMode.id, _RUN_MODE).name == "RunMode"
     finally:
         await controller.stop()
 

@@ -65,6 +65,19 @@ SYSTEM_CLUSTERS: set[int] = {
     0xFFF1FC05,  # UnitTesting
 }
 
+# Clusters derived from the spec's Mode Base: CurrentMode is set by ChangeToMode to one of the device's SupportedModes.
+MODE_CLUSTERS: tuple[int, ...] = (
+    0x49,  # OvenMode
+    0x51,  # LaundryWasherMode
+    0x52,  # RefrigeratorAndTemperatureControlledCabinetMode
+    0x54,  # RvcRunMode
+    0x55,  # RvcCleanMode
+    0x59,  # DishwasherMode
+    0x9D,  # EnergyEvseMode
+    0x9E,  # WaterHeaterMode
+    0x9F,  # DeviceEnergyManagementMode
+)
+
 # Commands hidden on otherwise user-facing clusters.
 SYSTEM_COMMANDS: set[tuple[int, int]] = {
     (0x101, 0x28),  # DoorLock.SetAliroReaderConfig (Aliro crypto material, like the Aliro* attributes)
@@ -80,9 +93,13 @@ SYSTEM_COMMANDS: set[tuple[int, int]] = {
     (0x300, 0x6),
     (0x300, 0x7),
     (0x300, 0xA),  # ColorControl MoveToHue / MoveToSaturation / hue+sat / color / MoveToColorTemperature
-    (0x102, 0x5),  # WindowCovering GoToLiftPercentage
-    (0x054, 0x0),  # RvcRunMode ChangeToMode
-    (0x055, 0x0),  # RvcCleanMode ChangeToMode
+    (0x102, 0x5),
+    (0x102, 0x8),  # WindowCovering GoToLiftPercentage / GoToTiltPercentage
+    *((cluster_id, 0x0) for cluster_id in MODE_CLUSTERS),  # ChangeToMode
+    (0x050, 0x0),  # ModeSelect ChangeToMode
+    (0x056, 0x0),  # TemperatureControl SetTemperature
+    (0x507, 0x0),  # MediaInput SelectInput
+    (0x50B, 0x0),  # AudioOutput SelectOutput
 }
 
 SYSTEM_ATTRIBUTES: set[int] = {
@@ -144,6 +161,8 @@ ATTRIBUTE_UNITS: dict[AttributeKey, ParameterUnit] = {
     # via the cluster's MeasurementUnit attribute) — not necessarily ppm. Left unmapped
     # (defaults to plain) rather than asserting a possibly-wrong unit.
     AttributeKey(0x56, 0x0): ParameterUnit.celsius,  # TemperatureControl.TemperatureSetpoint
+    AttributeKey(0x5F, 0x0): ParameterUnit.second,  # MicrowaveOvenControl.CookTime
+    AttributeKey(0x5F, 0x2): ParameterUnit.percentage,  # MicrowaveOvenControl.PowerSetting
     AttributeKey(0x90, 0x8): ParameterUnit.watt,  # ElectricalPowerMeasurement.ActivePower (raw mW, see ATTRIBUTE_SCALE)
     AttributeKey(0x90, 0x4): ParameterUnit.volt,  # ElectricalPowerMeasurement.Voltage (raw mV, see ATTRIBUTE_SCALE)
     AttributeKey(
@@ -255,6 +274,7 @@ ATTRIBUTE_MIN_STEPS: dict[AttributeKey, int | float] = {
     AttributeKey(0x0402, 0x0000): 0.01,  # MeasuredValue (temperature type, 0.01°C resolution)
     AttributeKey(0x0405, 0x0000): 0.01,  # MeasuredValue (0.01% resolution)
     AttributeKey(0x0403, 0x0000): 10,  # MeasuredValue (raw step 0.1 deci-kPa, scaled x100 to Pa -> 10 Pa)
+    AttributeKey(0x005F, 0x0002): 10,  # PowerSetting (percent; the device's PowerStep wins, see METADATA_SOURCES)
     AttributeKey(0x0102, 0x0008): 1,  # CurrentPositionLiftPercentage (plain percent 0-100, not Percent100ths)
     AttributeKey(0x0102, 0x0009): 1,  # CurrentPositionTiltPercentage (plain percent 0-100, not Percent100ths)
     AttributeKey(0x0102, 0x000B): 0.01,  # TargetPositionLiftPercent100ths (percent100ths, 0.01%)
@@ -270,6 +290,8 @@ ATTRIBUTE_RANGES: dict[AttributeKey, ValueRange] = {
     AttributeKey(0x102, 0x9): ValueRange(0, 100),  # WindowCovering.CurrentPositionTiltPercentage
     AttributeKey(0x202, 0x2): ValueRange(0, 100),  # FanControl.PercentSetting
     AttributeKey(0x202, 0x3): ValueRange(0, 100),  # FanControl.PercentCurrent
+    AttributeKey(0x05F, 0x0): ValueRange(1, 86400),  # MicrowaveOvenControl.CookTime (the device's MaxCookTime wins)
+    AttributeKey(0x05F, 0x2): ValueRange(10, 100),  # MicrowaveOvenControl.PowerSetting (its Min/MaxPower win)
 }
 
 
@@ -294,6 +316,8 @@ METADATA_SOURCES: dict[AttributeKey, MetadataSource] = {
     AttributeKey(0x201, 0x12): MetadataSource(0x03, 0x04),  # OccupiedHeatingSetpoint <- AbsMin/MaxHeatSetpointLimit
     AttributeKey(0x300, 0x07): MetadataSource(0x400B, 0x400C),  # ColorTemperatureMireds <- physical min/max mireds
     AttributeKey(0x056, 0x00): MetadataSource(0x01, 0x02, 0x03),  # TemperatureSetpoint <- Min/MaxTemperature, Step
+    AttributeKey(0x05F, 0x00): MetadataSource(max_attr=0x01),  # CookTime <- MaxCookTime
+    AttributeKey(0x05F, 0x02): MetadataSource(0x03, 0x04, 0x05),  # PowerSetting <- Min/MaxPower, PowerStep
 }
 
 
@@ -319,6 +343,7 @@ COMMAND_FIELD_SCALE: dict[tuple[int, int, str], ScaledField] = {
     (0x201, 0x0, "amount"): ScaledField(ParameterUnit.celsius, 0.1),  # Thermostat.SetpointRaiseLower
     # WindowCovering.GoToLiftPercentage, in percent like CurrentPositionLiftPercentage (see WRITE_COMMANDS)
     (0x102, 0x5, "liftPercent100thsValue"): ScaledField(ParameterUnit.percentage, 0.01),
+    (0x102, 0x8, "tiltPercent100thsValue"): ScaledField(ParameterUnit.percentage, 0.01),  # the same for tilt
 }
 
 # `bytes` command fields the user types as text: a UTF-8 `string` instead of base64 `data`.
@@ -350,6 +375,8 @@ EVERYDAY_CONTROL_ATTRIBUTES: set[AttributeKey] = {
     AttributeKey(0x201, 0x11),  # Thermostat.OccupiedCoolingSetpoint (the everyday "set the temp")
     AttributeKey(0x201, 0x12),  # Thermostat.OccupiedHeatingSetpoint
     AttributeKey(0x056, 0x00),  # TemperatureControl.TemperatureSetpoint
+    AttributeKey(0x05F, 0x00),  # MicrowaveOvenControl.CookTime
+    AttributeKey(0x05F, 0x02),  # MicrowaveOvenControl.PowerSetting
 }
 
 # Read-only attributes that ARE the live, everyday reading for their cluster (-> user). Anything
@@ -408,7 +435,6 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
     (0x101, 0x0),
     (0x101, 0x1),  # DoorLock Lock / Unlock  (credential/schedule cmds stay setting)
     (0x201, 0x0),  # Thermostat SetpointRaiseLower
-    (0x056, 0x0),  # TemperatureControl SetTemperature
     (0x060, 0x0),
     (0x060, 0x1),
     (0x060, 0x2),
@@ -416,7 +442,6 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
     (0x061, 0x0),
     (0x061, 0x3),
     (0x061, 0x80),  # RvcOperationalState Pause / Resume / GoHome
-    (0x050, 0x0),  # ModeSelect ChangeToMode
     (0x506, 0x0),
     (0x506, 0x1),
     (0x506, 0x2),  # MediaPlayback Play / Pause / Stop
@@ -431,12 +456,14 @@ EVERYDAY_COMMANDS: set[tuple[int, int]] = {
 class WriteCommand(NamedTuple):
     """How a value set on a read-only state attribute reaches the device: a value in `by_value` sends that
     argument-less command; any other value sends `command_id` with the value as its `field`, plus `arguments`
-    (scaled per COMMAND_FIELD_SCALE)."""
+    (scaled per COMMAND_FIELD_SCALE) and the current value of each `kept` field's attribute that the device has:
+    fields it would otherwise reset to their defaults."""
 
     by_value: dict[Any, int] = {}
     command_id: int | None = None
     field: str = ""
     arguments: dict[str, Any] = {}
+    kept: dict[str, AttributeKey] = {}
 
     def is_accepted(self, accepted_command_ids: list[int]) -> bool:
         """Whether the device takes any of these commands; an empty list means it didn't report them."""
@@ -449,6 +476,12 @@ class WriteCommand(NamedTuple):
 
 
 _INSTANTLY = {"transitionTime": 0, "optionsMask": 0, "optionsOverride": 0}
+_COOKING_PARAMETERS = {
+    "cookMode": AttributeKey(0x5E, 0x1),  # MicrowaveOvenMode.CurrentMode
+    "cookTime": AttributeKey(0x5F, 0x0),
+    "powerSetting": AttributeKey(0x5F, 0x2),
+    "wattSettingIndex": AttributeKey(0x5F, 0x7),
+}
 
 # Read-only state attributes set through their cluster's commands, so that one `control` parameter both shows the
 # state and changes it (the Hub forwards commands for control parameters only); a device that accepts none of the
@@ -474,19 +507,38 @@ WRITE_COMMANDS: dict[AttributeKey, WriteCommand] = {
     AttributeKey(0x506, 0x0): WriteCommand({0: 0x00, 1: 0x01}),  # MediaPlayback.CurrentState Playing→Play, Paused→Pause
     AttributeKey(0x061, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # RvcOperationalState Running→Resume, Paused→Pause
     AttributeKey(0x060, 0x4): WriteCommand({1: 0x03, 2: 0x00}),  # OperationalState Running→Resume, Paused→Pause
-    AttributeKey(0x054, 0x1): WriteCommand(command_id=0x00, field="newMode"),  # RvcRunMode.CurrentMode ChangeToMode
-    AttributeKey(0x055, 0x1): WriteCommand(command_id=0x00, field="newMode"),  # RvcCleanMode.CurrentMode ChangeToMode
+    AttributeKey(0x102, 0x9): WriteCommand(  # WindowCovering.TiltPercentage GoToTiltPercentage
+        command_id=0x08, field="tiltPercent100thsValue"
+    ),
+    # CurrentMode ChangeToMode
+    **{AttributeKey(c, 0x1): WriteCommand(command_id=0x00, field="newMode") for c in MODE_CLUSTERS},
+    AttributeKey(0x050, 0x3): WriteCommand(command_id=0x00, field="newMode"),  # ModeSelect.CurrentMode ChangeToMode
+    # TemperatureControl.TemperatureSetpoint / SelectedTemperatureLevel SetTemperature (a device has one of them)
+    AttributeKey(0x056, 0x0): WriteCommand(command_id=0x00, field="targetTemperature"),
+    AttributeKey(0x056, 0x4): WriteCommand(command_id=0x00, field="targetTemperatureLevel"),
+    # MicrowaveOvenControl SetCookingParameters, which never starts the oven here
+    **{
+        key: WriteCommand(command_id=0x00, field=field, kept=_COOKING_PARAMETERS)
+        for field, key in _COOKING_PARAMETERS.items()
+        if key.cluster_id == 0x5F
+    },
+    AttributeKey(0x507, 0x1): WriteCommand(command_id=0x00, field="index"),  # MediaInput.CurrentInput SelectInput
+    AttributeKey(0x50B, 0x1): WriteCommand(command_id=0x00, field="index"),  # AudioOutput.CurrentOutput SelectOutput
 }
 # ClosureControl.MainState: a struct position can't cycle, so it's a one-value button and the
 # controller picks Stop / MoveTo from the current state (see MatterController._write_command).
 CLOSURE_MAIN_STATE = AttributeKey(0x104, 0x1)
 COMMAND_WRITTEN_ATTRIBUTES: set[AttributeKey] = {*WRITE_COMMANDS, CLOSURE_MAIN_STATE}
 
-# Mode attributes whose modes the device defines: the attribute -> its SupportedModes list (ModeOptionStructs: label,
-# mode, modeTags), which gives the parameter its valid_values (mode -> label).
+# Attributes whose options the device defines: the attribute -> its list of them, which gives the parameter its
+# valid_values. An option is a struct with its own value and label, or a plain label whose index is the value.
 SUPPORTED_MODES: dict[AttributeKey, int] = {
-    AttributeKey(0x054, 0x1): 0x0,  # RvcRunMode.CurrentMode <- SupportedModes
-    AttributeKey(0x055, 0x1): 0x0,  # RvcCleanMode.CurrentMode <- SupportedModes
+    **{AttributeKey(c, 0x1): 0x0 for c in MODE_CLUSTERS},  # CurrentMode <- SupportedModes
+    AttributeKey(0x050, 0x3): 0x2,  # ModeSelect.CurrentMode <- SupportedModes
+    AttributeKey(0x056, 0x4): 0x5,  # TemperatureControl.SelectedTemperatureLevel <- SupportedTemperatureLevels
+    AttributeKey(0x05F, 0x7): 0x6,  # MicrowaveOvenControl.SelectedWattIndex <- SupportedWatts
+    AttributeKey(0x507, 0x1): 0x0,  # MediaInput.CurrentInput <- InputList
+    AttributeKey(0x50B, 0x1): 0x0,  # AudioOutput.CurrentOutput <- OutputList
 }
 
 
@@ -516,14 +568,8 @@ class MainParameterSpec(NamedTuple):
 MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
     0x00000006: MainParameterSpec(0x00000000, None, is_attribute=True),  # OnOff.OnOff, a bool: a tap flips it
     # Thermostat intentionally has NO one-tap: "raise or lower?" isn't a sensible tile action —
-    # tapping a thermostat should open its screen, not nudge a setpoint blind.
+    # tapping a thermostat should open its screen, not nudge a setpoint blind. TemperatureControl (ovens, fridges) too.
     0x00000202: MainParameterSpec(0x00000000, {0x00, 0x04}, is_attribute=True),  # FanControl.FanMode Off↔On
-    0x00000056: MainParameterSpec(
-        0x00000000,
-        {"targetTemperature": 22},  # °C, see COMMAND_FIELD_SCALE
-        # TemperatureControl.SetTemperature (targetTemperature/targetTemperatureLevel are
-        # feature-gated & mutually exclusive; targetTemperature covers the common "TN" case)
-    ),
     # RvcRunMode.CurrentMode Idle↔Cleaning: a tap starts a clean from idle (or the dock) and stops a running or
     # paused one; ahead of RvcOperationalState Running↔Paused, which can't start a clean
     0x00000054: MainParameterSpec(0x00000001, None, is_attribute=True, mode_tags=(0x4000, 0x4001)),
@@ -538,7 +584,7 @@ MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
     ),  # RvcOperationalState Running↔Paused
     # Unverified: OperationalState.Start wins on a Microwave Oven anyway; to verify on real devices.
     # 0x0000005F: MainParameterSpec(0x00000001, {"timeToAdd": 30}),  # MicrowaveOvenControl.AddMoreTime
-    0x00000050: MainParameterSpec(0x00000000, {"newMode": 0}),  # ModeSelect.ChangeToMode
+    0x00000050: MainParameterSpec(0x00000003, None, is_attribute=True),  # ModeSelect.CurrentMode, through its modes
     0x00000101: MainParameterSpec(0x00000000, {1, 2}, is_attribute=True),  # DoorLock.LockState Locked↔Unlocked
     # 0x0000005C: MainParameterSpec(0x00000000, None),  # SmokeCoAlarm.SelfTestRequest
     0x00000506: MainParameterSpec(

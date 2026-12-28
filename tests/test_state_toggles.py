@@ -11,18 +11,25 @@ import json
 from typing import Any
 
 import pytest
+from chip.clusters.ClusterObjects import ALL_CLUSTERS
 from chip.clusters.Objects import (
+    AudioOutput,
     ClosureControl,
     ColorControl,
     DoorLock,
     FanControl,
     LevelControl,
+    MediaInput,
     MediaPlayback,
+    MicrowaveOvenControl,
+    MicrowaveOvenMode,
+    ModeSelect,
     OnOff,
     OperationalState,
     RvcCleanMode,
     RvcOperationalState,
     RvcRunMode,
+    TemperatureControl,
     ValveConfigurationAndControl,
     WindowCovering,
 )
@@ -42,6 +49,7 @@ from matter_server.common.helpers.util import dataclass_from_dict
 from matter_server.common.models import MatterNodeData
 
 from majordom_matter import MatterController
+from majordom_matter.matter_spec import MODE_CLUSTERS
 from majordom_matter.model import MatterDevice, MatterDeviceState, MatterParameterTypeEnum
 from majordom_matter.testing import _FIXTURE, FakeMatterClient, draft_for, load_on_off_light_node
 
@@ -663,5 +671,145 @@ async def test_vacuum_clean_mode_is_a_control_with_the_devices_modes(monkeypatch
         )
         await _write(controller, device, clean_mode, 7)
         assert fake.sent_commands[-1][2] == RvcCleanMode.Commands.ChangeToMode(newMode=uint(7))
+    finally:
+        await controller.stop()
+
+
+_LABELS = {1: "Normal", 4: "Quick"}
+_MODES = [_mode("Normal", 1), _mode("Quick", 4)]
+
+
+@pytest.mark.parametrize(
+    ("cluster", "options", "attributes", "valid_values", "value", "expected"),
+    [
+        *(
+            (
+                cluster := ALL_CLUSTERS[cluster_id],
+                (0x0, _MODES),
+                {0x1: 1},
+                _LABELS,
+                4,
+                cluster.Commands.ChangeToMode(uint(4)),
+            )
+            for cluster_id in MODE_CLUSTERS
+        ),
+        (ModeSelect, (0x2, _MODES), {0x3: 1}, _LABELS, 4, ModeSelect.Commands.ChangeToMode(newMode=uint(4))),
+        (
+            TemperatureControl,
+            (0x5, ["Cold", "Warm"]),
+            {0x4: 0},
+            {0: "Cold", 1: "Warm"},
+            1,
+            TemperatureControl.Commands.SetTemperature(targetTemperatureLevel=uint(1)),
+        ),
+        (
+            MediaInput,
+            (0x0, [{"0": 2, "1": 4, "2": "HDMI 1", "3": ""}, {"0": 5, "1": 4, "2": "HDMI 2", "3": ""}]),
+            {0x1: 2},
+            {2: "HDMI 1", 5: "HDMI 2"},
+            5,
+            MediaInput.Commands.SelectInput(index=uint(5)),
+        ),
+        (
+            AudioOutput,
+            (0x0, [{"0": 1, "1": 0, "2": "TV"}, {"0": 3, "1": 1, "2": "Soundbar"}]),
+            {0x1: 1},
+            {1: "TV", 3: "Soundbar"},
+            3,
+            AudioOutput.Commands.SelectOutput(index=uint(3)),
+        ),
+    ],
+)
+async def test_a_choice_is_a_control_with_the_devices_options(
+    monkeypatch, cluster, options, attributes, valid_values, value, expected
+):
+    node = _node_with(cluster.id, {options[0]: options[1], **attributes}, [0x00])
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        choice = _attribute(state, cluster.id, next(iter(attributes)))
+        assert (choice.data_type, choice.role, choice.visibility, choice.valid_values) == (
+            ParameterDataType.enum,
+            ParameterRole.control,
+            ParameterVisibility.user,
+            valid_values,
+        )
+        await _write(controller, device, choice, value)
+        assert fake.sent_commands[-1][2] == expected
+        [command] = _commands(state, cluster.id, 0x00)
+        assert command.visibility is ParameterVisibility.system
+    finally:
+        await controller.stop()
+
+
+async def test_mode_select_tap_goes_to_the_next_mode(monkeypatch):
+    node = _node_with(ModeSelect.id, {0x2: _MODES, 0x3: 1}, [0x00])
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        assert await _tap(controller, fake, device, _main(state)) == ModeSelect.Commands.ChangeToMode(newMode=uint(4))
+    finally:
+        await controller.stop()
+
+
+async def test_temperature_setpoint_is_written_through_set_temperature(monkeypatch):
+    node = _node_with(TemperatureControl.id, {0x0: 400, 0x1: 100, 0x2: 800, 0x3: 50}, [0x00])
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        setpoint = _attribute(state, TemperatureControl.id, 0x0)
+        assert setpoint.value == 4 and setpoint.role is ParameterRole.control
+        await _write(controller, device, setpoint, 5.5)
+        assert fake.sent_commands[-1][2] == TemperatureControl.Commands.SetTemperature(targetTemperature=550)
+        assert fake.written_attributes == []
+        assert state.main_parameter != setpoint.id
+    finally:
+        await controller.stop()
+
+
+async def test_microwave_settings_keep_each_other(monkeypatch):
+    # SetCookingParameters resets every field it doesn't carry
+    set_parameters = MicrowaveOvenControl.Commands.SetCookingParameters
+    mode = {MicrowaveOvenMode.id: ({0x0: _MODES, 0x1: 4}, [])}
+    by_power = _node_with(MicrowaveOvenControl.id, {0x0: 60, 0x1: 1800, 0x2: 80, 0x3: 20, 0x4: 90, 0x5: 5}, [0], mode)
+    controller, fake, device, state = await _pair(monkeypatch, by_power)
+    try:
+        cook_time, power = (_attribute(state, MicrowaveOvenControl.id, attribute_id) for attribute_id in (0x0, 0x2))
+        assert (cook_time.min_value, cook_time.max_value) == (1, 1800)
+        assert (power.min_value, power.max_value, power.min_step) == (20, 90, 5)
+        await _write(controller, device, cook_time, 90)
+        assert fake.sent_commands[-1][2] == set_parameters(cookMode=uint(4), cookTime=uint(90), powerSetting=uint(80))
+        await _write(controller, device, power, 50)
+        assert fake.sent_commands[-1][2] == set_parameters(cookMode=uint(4), cookTime=uint(60), powerSetting=uint(50))
+    finally:
+        await controller.stop()
+
+    by_watts = _node_with(MicrowaveOvenControl.id, {0x0: 60, 0x1: 1800, 0x6: [300, 800], 0x7: 1}, [0], mode)
+    controller, fake, device, state = await _pair(monkeypatch, by_watts)
+    try:
+        watts = _attribute(state, MicrowaveOvenControl.id, 0x7)
+        assert watts.valid_values == {0: "300", 1: "800"}
+        await _write(controller, device, watts, 0)
+        assert fake.sent_commands[-1][2] == set_parameters(
+            cookMode=uint(4), cookTime=uint(60), wattSettingIndex=uint(0)
+        )
+    finally:
+        await controller.stop()
+
+
+async def test_cover_tilt_goes_to_any_percentage(monkeypatch):
+    node = _node_with(WindowCovering.id, {0x9: 0}, [0, 1, 2, 8])
+    controller, fake, device, state = await _pair(monkeypatch, node)
+    try:
+        await _write(controller, device, _attribute(state, WindowCovering.id, 0x9), 40)
+        assert fake.sent_commands[-1][2] == WindowCovering.Commands.GoToTiltPercentage(
+            tiltPercent100thsValue=uint(4000)
+        )
+    finally:
+        await controller.stop()
+
+
+async def test_a_read_only_attribute_without_a_command_is_a_reading(monkeypatch):
+    node = _node_with(WindowCovering.id, {WindowCovering.Attributes.OperationalStatus.attribute_id: 0}, [0, 1, 2])
+    controller, _fake, _device, state = await _pair(monkeypatch, node)
+    try:
+        assert _attribute(state, WindowCovering.id, 0xA).role is ParameterRole.sensor
     finally:
         await controller.stop()

@@ -1182,8 +1182,10 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
         if write.command_id is None:
             raise InvalidCommandError(f"{cluster.__class__.__name__} state {value!r} cannot be set from MajorDom")
         command_class = self._command_class(cluster, write.command_id)
+        kept = {field: node.get_attribute_value(endpoint_id, *attribute) for field, attribute in write.kept.items()}
+        arguments = {field: current for field, current in kept.items() if current is not None}
         return command_class(
-            **self._mapper.parse_data_for_command(command_class, {**write.arguments, write.field: value})
+            **self._mapper.parse_data_for_command(command_class, {**write.arguments, **arguments, write.field: value})
         )
 
     @staticmethod

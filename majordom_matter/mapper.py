@@ -30,6 +30,7 @@ from .matter_spec import (
     ATTRIBUTE_SCALE,
     ATTRIBUTE_UNITS,
     COMMAND_FIELD_SCALE,
+    COMMAND_WRITTEN_ATTRIBUTES,
     EVERYDAY_COMMANDS,
     FIELD_TYPE_TO_DATA_TYPE,
     METADATA_SOURCES,
@@ -276,12 +277,20 @@ class MatterMapper:
         raw = self.normalize_value(endpoint.get_attribute_value(key.cluster_id, source.step_attr))
         return default if raw is None else self.apply_attribute_scale(key.cluster_id, key.attribute_id, raw)
 
-    def supported_modes(self, endpoint, key: AttributeKey) -> list[dict[str, Any]]:
-        """A mode attribute's ModeOptionStructs (see SUPPORTED_MODES); empty for any other attribute, or a device
-        that reports none."""
+    def supported_modes(self, endpoint, key: AttributeKey) -> list[Any]:
+        """The options the device defines for an attribute (see SUPPORTED_MODES); empty for any other attribute, or a
+        device that reports none."""
         if (attribute_id := SUPPORTED_MODES.get(key)) is None:
             return []
         return self.normalize_value(endpoint.get_attribute_value(key.cluster_id, attribute_id)) or []
+
+    @staticmethod
+    def mode_labels(modes: list[Any]) -> dict[int, str]:
+        """Options as valid_values (value -> label): ModeOptionStructs, input or output structs, or plain labels."""
+        return dict(
+            (m.get("mode", m.get("index")), m.get("label", m.get("name"))) if isinstance(m, dict) else (index, str(m))
+            for index, m in enumerate(modes)
+        )
 
     def tagged_modes(self, endpoint, key: AttributeKey, tags: tuple[int, ...]) -> set[int] | None:
         """The first supported mode carrying each standard (not manufacturer) tag; None when one carries none."""
@@ -526,7 +535,10 @@ class MatterMapper:
             )
             visibility = spec.visibility
             role = spec.role if spec.role is not None else (ParameterRole.control if writable else ParameterRole.sensor)
-            if (write := WRITE_COMMANDS.get(key)) is not None and not write.is_accepted(accepted_command_ids):
+            write = WRITE_COMMANDS.get(key)
+            if not writable and (
+                key not in COMMAND_WRITTEN_ATTRIBUTES or (write and not write.is_accepted(accepted_command_ids))
+            ):
                 role = ParameterRole.sensor
             if source.startswith("fallback"):
                 logging.warning(
@@ -542,7 +554,7 @@ class MatterMapper:
                     # Keys are numeric values sent to device, values are display labels
                     valid_values = {m.value: m.name for m in t}
             if modes := self.supported_modes(endpoint, key):
-                valid_values = {m["mode"]: m["label"] for m in modes}
+                valid_values = self.mode_labels(modes)
 
             # priority 2: spec table, 3: wire-type range
             min_value, max_value = ATTRIBUTE_RANGES.get(key) or self.get_min_max_value(attribute, raw_value)

@@ -1,7 +1,7 @@
 from typing import override
 
 from matter_server.client import MatterClient as _MatterClient
-from matter_server.common.models import EventMessage, EventType, SuccessResultMessage
+from matter_server.common.models import APICommand, EventMessage, EventType, SuccessResultMessage
 
 _FEATURE_MAP = "/65532"  # the attribute path's ending: global attribute 0xFFFC
 
@@ -36,6 +36,11 @@ class MatterClient(_MatterClient):
             return _fix_message(await receive())
 
         self.connection.receive_message_or_raise = receive_fixed  # ty: ignore[invalid-assignment]
+
+    async def get_vendor_names(self, vendor_ids: list[int]) -> dict[int, str]:
+        """The CSA ledger's names of those vendors it knows."""
+        names = await self.send_command(APICommand.GET_VENDOR_NAMES, require_schema=3, filter_vendors=vendor_ids)
+        return {int(vendor_id): name for vendor_id, name in names.items()}  # keyed by the id's string
 
     @override
     def _handle_event_message(self, msg: EventMessage):

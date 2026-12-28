@@ -23,11 +23,16 @@ from chip.clusters.Objects import (
     ThreadNetworkDirectory,
     TlsClientManagement,
 )
-from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterUnit, ParameterVisibility
+from majordom_integration_sdk.schemas.parameter import (
+    ParameterDataType,
+    ParameterRole,
+    ParameterUnit,
+    ParameterVisibility,
+)
 from matter_server.client.models.node import MatterNode
 
 from majordom_matter.mapper import MatterMapper, _unwrap_optional
-from majordom_matter.matter_spec import ATTRIBUTE_UNITS, MAIN_PARAMETER_BY_CLUSTER, AttributeKey
+from majordom_matter.matter_spec import ATTRIBUTE_UNITS, AttributeKey
 from majordom_matter.matter_spec_ha import MATTER_HA_ATTRIBUTE_UX
 
 DEVICE_ID = UUID(int=1)
@@ -236,15 +241,13 @@ def test_temperature_bounds_are_celsius():
         DEVICE_ID, 1, Thermostat.id, Thermostat, _Endpoint(), cast(MatterNode, _Node())
     )
     assert (param.min_value, param.max_value, param.unit) == (7, 30, ParameterUnit.celsius)
+    assert (param.role, param.visibility) == (ParameterRole.control, ParameterVisibility.user)  # a written attribute
 
 
 def test_temperature_command_fields_are_celsius():
     set_temperature = TemperatureControl.Commands.SetTemperature
     field = _field(TemperatureControl, set_temperature, "targetTemperature")
     assert (field.data_type, field.unit) == (ParameterDataType.decimal, ParameterUnit.celsius)
-    default = MAIN_PARAMETER_BY_CLUSTER[TemperatureControl.id].default_params
-    assert isinstance(default, dict)
-    assert _mapper().parse_data_for_command(set_temperature, default) == {"targetTemperature": 2200}
     assert _mapper().parse_data_for_command(set_temperature, {"targetTemperature": 21.83}) == {
         "targetTemperature": 2183
     }

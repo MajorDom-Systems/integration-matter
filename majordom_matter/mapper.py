@@ -26,17 +26,21 @@ from matter_server.common.helpers.util import parse_value
 
 from .matter_spec import (
     ATTRIBUTE_MIN_STEPS,
+    ATTRIBUTE_RANGES,
     ATTRIBUTE_SCALE,
     ATTRIBUTE_UNITS,
     COMMAND_FIELD_SCALE,
+    COMMAND_WRITTEN_ATTRIBUTES,
     EVERYDAY_COMMANDS,
     FIELD_TYPE_TO_DATA_TYPE,
     METADATA_SOURCES,
     MIN_MAX_VALUE,
+    SUPPORTED_MODES,
     SYSTEM_ATTRIBUTES,
     SYSTEM_CLUSTERS,
     SYSTEM_COMMANDS,
     TEXT_BYTES_FIELDS,
+    WRITE_COMMANDS,
     AttributeKey,
     classify_attribute,
 )
@@ -273,6 +277,34 @@ class MatterMapper:
         raw = self.normalize_value(endpoint.get_attribute_value(key.cluster_id, source.step_attr))
         return default if raw is None else self.apply_attribute_scale(key.cluster_id, key.attribute_id, raw)
 
+    def supported_modes(self, endpoint, key: AttributeKey) -> list[Any]:
+        """The options the device defines for an attribute (see SUPPORTED_MODES); empty for any other attribute, or a
+        device that reports none."""
+        if (attribute_id := SUPPORTED_MODES.get(key)) is None:
+            return []
+        return self.normalize_value(endpoint.get_attribute_value(key.cluster_id, attribute_id)) or []
+
+    @staticmethod
+    def mode_labels(modes: list[Any]) -> dict[int, str]:
+        """Options as valid_values (value -> label): ModeOptionStructs, input or output structs, or plain labels."""
+        return dict(
+            (m.get("mode", m.get("index")), m.get("label", m.get("name"))) if isinstance(m, dict) else (index, str(m))
+            for index, m in enumerate(modes)
+        )
+
+    def tagged_modes(self, endpoint, key: AttributeKey, tags: tuple[int, ...]) -> set[int] | None:
+        """The first supported mode carrying each standard (not manufacturer) tag; None when one carries none."""
+        modes = self.supported_modes(endpoint, key)
+        found: set[int] = set()
+        for tag in tags:
+            tagged = (
+                m["mode"] for m in modes if any(t["mfgCode"] is None and t["value"] == tag for t in m["modeTags"])
+            )
+            if (mode := next(tagged, None)) is None:
+                return None
+            found.add(mode)
+        return found
+
     def get_min_max_value(self, attribute, value) -> tuple[int | None, int | None]:
         """
         Encodes the attribute value to TLV to discover its wire type,
@@ -459,6 +491,7 @@ class MatterMapper:
 
         # Only process attributes actually present on this device
         supported_attribute_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFFB) or []
+        accepted_command_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFF9) or []
 
         for name, attribute in inspect.getmembers(cluster.Attributes, inspect.isclass):
             if not issubclass(attribute, ClusterAttributeDescriptor):
@@ -502,6 +535,11 @@ class MatterMapper:
             )
             visibility = spec.visibility
             role = spec.role if spec.role is not None else (ParameterRole.control if writable else ParameterRole.sensor)
+            write = WRITE_COMMANDS.get(key)
+            if not writable and (
+                key not in COMMAND_WRITTEN_ATTRIBUTES or (write and not write.is_accepted(accepted_command_ids))
+            ):
+                role = ParameterRole.sensor
             if source.startswith("fallback"):
                 logging.warning(
                     f"Uncurated attribute cluster {cluster_id:#x} attr {attribute_id:#x} ({name}) -> "
@@ -515,8 +553,11 @@ class MatterMapper:
                 if issubclass(t, (enum.Enum, enum.Flag)):
                     # Keys are numeric values sent to device, values are display labels
                     valid_values = {m.value: m.name for m in t}
+            if modes := self.supported_modes(endpoint, key):
+                valid_values = self.mode_labels(modes)
 
-            min_value, max_value = self.get_min_max_value(attribute, raw_value)  # priority 3: wire-type range
+            # priority 2: spec table, 3: wire-type range
+            min_value, max_value = ATTRIBUTE_RANGES.get(key) or self.get_min_max_value(attribute, raw_value)
             min_value, max_value = self.resolve_runtime_bounds(  # priority 1: device's own limit attrs
                 key, cluster_id, endpoint, name, min_value, max_value
             )
@@ -539,6 +580,8 @@ class MatterMapper:
                     f"(cluster {cluster_id:#x}, attribute {attribute_id:#x}); skipping parameter"
                 )
                 continue
+            if modes:
+                data_type = ParameterDataType.enum
 
             params.append(
                 MatterParameter(

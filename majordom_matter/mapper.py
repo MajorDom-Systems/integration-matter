@@ -26,6 +26,7 @@ from matter_server.common.helpers.util import parse_value
 
 from .matter_spec import (
     ATTRIBUTE_MIN_STEPS,
+    ATTRIBUTE_RANGES,
     ATTRIBUTE_SCALE,
     ATTRIBUTE_UNITS,
     COMMAND_FIELD_SCALE,
@@ -37,6 +38,7 @@ from .matter_spec import (
     SYSTEM_CLUSTERS,
     SYSTEM_COMMANDS,
     TEXT_BYTES_FIELDS,
+    WRITE_COMMANDS,
     AttributeKey,
     classify_attribute,
 )
@@ -459,6 +461,7 @@ class MatterMapper:
 
         # Only process attributes actually present on this device
         supported_attribute_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFFB) or []
+        accepted_command_ids: list[int] = node.get_attribute_value(endpoint_id, cluster_id, 0xFFF9) or []
 
         for name, attribute in inspect.getmembers(cluster.Attributes, inspect.isclass):
             if not issubclass(attribute, ClusterAttributeDescriptor):
@@ -502,6 +505,8 @@ class MatterMapper:
             )
             visibility = spec.visibility
             role = spec.role if spec.role is not None else (ParameterRole.control if writable else ParameterRole.sensor)
+            if (write := WRITE_COMMANDS.get(key)) is not None and not write.is_accepted(accepted_command_ids):
+                role = ParameterRole.sensor
             if source.startswith("fallback"):
                 logging.warning(
                     f"Uncurated attribute cluster {cluster_id:#x} attr {attribute_id:#x} ({name}) -> "
@@ -516,7 +521,8 @@ class MatterMapper:
                     # Keys are numeric values sent to device, values are display labels
                     valid_values = {m.value: m.name for m in t}
 
-            min_value, max_value = self.get_min_max_value(attribute, raw_value)  # priority 3: wire-type range
+            # priority 2: spec table, 3: wire-type range
+            min_value, max_value = ATTRIBUTE_RANGES.get(key) or self.get_min_max_value(attribute, raw_value)
             min_value, max_value = self.resolve_runtime_bounds(  # priority 1: device's own limit attrs
                 key, cluster_id, endpoint, name, min_value, max_value
             )

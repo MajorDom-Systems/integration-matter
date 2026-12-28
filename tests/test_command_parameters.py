@@ -23,7 +23,12 @@ from chip.clusters.Objects import (
     ThreadNetworkDirectory,
     TlsClientManagement,
 )
-from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterUnit, ParameterVisibility
+from majordom_integration_sdk.schemas.parameter import (
+    ParameterDataType,
+    ParameterRole,
+    ParameterUnit,
+    ParameterVisibility,
+)
 from matter_server.client.models.node import MatterNode
 
 from majordom_matter.mapper import MatterMapper, _unwrap_optional
@@ -236,6 +241,7 @@ def test_temperature_bounds_are_celsius():
         DEVICE_ID, 1, Thermostat.id, Thermostat, _Endpoint(), cast(MatterNode, _Node())
     )
     assert (param.min_value, param.max_value, param.unit) == (7, 30, ParameterUnit.celsius)
+    assert (param.role, param.visibility) == (ParameterRole.control, ParameterVisibility.user)  # a written attribute
 
 
 def test_temperature_command_fields_are_celsius():

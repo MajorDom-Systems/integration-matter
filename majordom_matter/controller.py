@@ -55,9 +55,9 @@ from .exceptions import MatterUnexpectedError
 from .mapper import MatterMapper
 from .matter_spec import (
     CLOSURE_MAIN_STATE,
+    COMMAND_WRITTEN_ATTRIBUTES,
     MAIN_PARAMETER_BY_CLUSTER,
-    STATE_TOGGLE_ATTRIBUTES,
-    STATE_TOGGLE_COMMANDS,
+    WRITE_COMMANDS,
     AttributeKey,
     DefaultParams,
     MainParameterSpec,
@@ -618,6 +618,7 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             return None  # asleep or away: the availability callback tells the Hub once it answers
         state = MatterDeviceState.model_validate({**device.model_dump(), "available": True, "parameters": []})
         self._read_parameters(state, node)
+        await self._replace_unusable_main_parameter(device, state)
         return state
 
     async def _correct_transport(self, device: MatterDevice, node: MatterNode):
@@ -700,6 +701,19 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             }
         state.parameters = parameters
 
+    async def _replace_unusable_main_parameter(self, device: MatterDevice, state: MatterDeviceState):
+        """The Hub keeps a paired device's main parameter as long as it exists, also once a newer mapping hides it
+        (OnOff.Toggle), and a tap then does nothing. One that still works stays: it may be the user's choice."""
+        if None in (device.main_parameter, state.main_parameter):
+            return
+        if state.can_set_main_parameter(device.main_parameter):
+            return
+        async with self.platform.device_repository(self) as device_repository:
+            stored = await device_repository.get(physical_id=device.physical_id, as_=MatterDevice)
+            if stored is not None:
+                stored.main_parameter = state.main_parameter
+                await device_repository.save(stored)
+
     async def send_command(self, command: DeviceCommand, device: MatterDevice, parameter: MatterParameter):
         try:
             node = self._require_node(device)
@@ -719,10 +733,11 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                     await self._execute_cluster_command(device, node, endpoint_id, cluster, parameter, command)
                 elif parameter.integration_data.type is MatterParameterTypeEnum.attribute:
                     attribute_id = parameter.integration_data.attribute_id
-                    if attribute_id is not None and AttributeKey(cluster_id, attribute_id) in STATE_TOGGLE_ATTRIBUTES:
-                        cluster_command = self._state_toggle_command(
-                            node, endpoint_id, cluster, attribute_id, command.value
-                        )
+                    if (
+                        attribute_id is not None
+                        and AttributeKey(cluster_id, attribute_id) in COMMAND_WRITTEN_ATTRIBUTES
+                    ):
+                        cluster_command = self._write_command(node, endpoint_id, cluster, attribute_id, command.value)
                         await self._require_matter_client().send_device_command(
                             node.node_id,
                             endpoint_id,
@@ -1134,9 +1149,8 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
 
         raise InvalidCommandError(f"Command {command_id} not found on cluster {cluster.id}")
 
-    @staticmethod
-    def _state_toggle_command(node: MatterNode, endpoint_id: int, cluster, attribute_id: int, value) -> ClusterCommand:
-        """The command that sets a read-only state attribute to `value` (see STATE_TOGGLE_ATTRIBUTES)."""
+    def _write_command(self, node: MatterNode, endpoint_id: int, cluster, attribute_id: int, value) -> ClusterCommand:
+        """The command that sets a read-only state attribute to `value` (see COMMAND_WRITTEN_ATTRIBUTES)."""
         current = node.get_attribute_value(endpoint_id, cluster.id, attribute_id)
         key = AttributeKey(cluster.id, attribute_id)
         if key == CLOSURE_MAIN_STATE:
@@ -1162,14 +1176,25 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
             raise InvalidCommandError(
                 "OperationalState only pauses or resumes a running cycle; it never starts one from idle"
             )
-        command_id = STATE_TOGGLE_COMMANDS[key].get(value)
-        if command_id is None:
+        write = WRITE_COMMANDS[key]
+        if (command_id := write.by_value.get(value)) is not None:
+            return self._command_class(cluster, command_id)()
+        if write.command_id is None:
             raise InvalidCommandError(f"{cluster.__class__.__name__} state {value!r} cannot be set from MajorDom")
+        command_class = self._command_class(cluster, write.command_id)
+        return command_class(
+            **self._mapper.parse_data_for_command(command_class, {**write.arguments, write.field: value})
+        )
+
+    @staticmethod
+    def _command_class(cluster, command_id: int) -> type[ClusterCommand]:
         return next(
             command_class
             for _, command_class in inspect.getmembers(cluster.Commands, inspect.isclass)
-            if issubclass(command_class, ClusterCommand) and command_class.command_id == command_id
-        )()
+            if issubclass(command_class, ClusterCommand)
+            and getattr(command_class, "is_client", True)
+            and command_class.command_id == command_id
+        )
 
     async def _write_cluster_attribute(
         self, node, endpoint_id: int, cluster_id: int, parameter: MatterParameter, command: DeviceCommand
@@ -1214,9 +1239,9 @@ class MatterController(AbstractController[MatterDevice, MatterParameter, NoSetti
                     spec_id = spec.command_or_attribute_id
                     if spec.is_attribute:
                         # A state toggle also needs every command it taps through.
-                        needed_command_ids = STATE_TOGGLE_COMMANDS.get(AttributeKey(cluster_id, spec_id), {}).values()
+                        write = WRITE_COMMANDS.get(AttributeKey(cluster_id, spec_id))
                         supported = (not supported_attribute_ids or spec_id in supported_attribute_ids) and (
-                            not accepted_command_ids or set(needed_command_ids) <= set(accepted_command_ids)
+                            write is None or write.taps(accepted_command_ids)
                         )
                         parameter_id = self._mapper.attribute_parameter_uuid(
                             physical_id, endpoint_id, cluster_id, spec_id
